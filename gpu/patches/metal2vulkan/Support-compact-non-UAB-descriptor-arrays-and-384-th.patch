@@ -1,0 +1,788 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: chenjin1494 <chenjin1494@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 23:20:23 +0800
+Subject: [PATCH] Support compact non-UAB descriptor arrays and 384-thread
+ workgroups under M2V_SMALL_FLOOR
+
+Signed-off-by: chenjin1494 <chenjin1494@users.noreply.github.com>
+---
+ crates/metal2vulkan-runtime/src/arrays.rs     | 144 ++++++++-----
+ crates/metal2vulkan-runtime/src/device.rs     |   1 +
+ crates/metal2vulkan-runtime/src/floor.rs      | 191 +++++++++++++++++-
+ .../src/render_encoder.rs                     |   2 +-
+ .../metal2vulkan-runtime/src/tests/arrays.rs  |   9 +-
+ .../metal2vulkan-runtime/src/tests/floor.rs   |  43 +++-
+ crates/metal2vulkan-runtime/src/texture.rs    |   6 +-
+ 7 files changed, 330 insertions(+), 66 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/arrays.rs b/crates/metal2vulkan-runtime/src/arrays.rs
+index f0762d8d360f78364fa8b86ebddc059823a63bf9..12d2afcb80cb60145c9a812496d0d00b011baffc 100644
+--- a/crates/metal2vulkan-runtime/src/arrays.rs
++++ b/crates/metal2vulkan-runtime/src/arrays.rs
+@@ -77,8 +77,8 @@ use crate::counters::{Counters, Gauge, Metric, Part};
+ use crate::device::lock;
+ use crate::error::{Error, Limit, Refusal};
+ use crate::floor::{
+-    BelowFloor, Missing, LEVEL_ELEMENTS, LEVEL_RUN, PLANE_ELEMENTS, SAMPLERS, SAMPLER_ARRAYS,
+-    SAMPLER_ELEMENTS, SAMPLER_VARIANTS, TEXTURES,
++    ArraySizes, BelowFloor, Missing, LEVEL_ELEMENTS, LEVEL_RUN, PLANE_ELEMENTS, SAMPLERS, SAMPLER_ARRAYS,
++    TEXTURES,
+ };
+ use crate::Device;
+ use ash::vk;
+@@ -117,7 +117,9 @@ pub(crate) const SAMPLED_ELEMENTS: u32 = 2 * TEXTURES;
+ /// [`TEXTURES`]. Of the storage-texture array it is the last level element: a texture has at most
+ /// 15 of its run's 16 (`Texture::hold_levels`), and an access past its levels reaches none. Of the
+ /// second-plane array it is index 0's: a nil texture has no second plane.
++#[allow(dead_code)]
+ pub(crate) const SAMPLED_NULL: u32 = TEXTURES;
++#[allow(dead_code)]
+ pub(crate) const STORAGE_NULL: u32 = TEXTURES + LEVEL_ELEMENTS - 1;
+ pub(crate) const PLANE_NULL: u32 = 0;
+ 
+@@ -259,6 +261,7 @@ pub(crate) struct Placed {
+ /// The indices granted, one bit per index of each class's array, and of those the indices an
+ /// object holds, each with its one owner: the object placed there last.
+ pub(crate) struct Grants {
++    sizes: ArraySizes,
+     granted: [Bits; 2],
+     /// Each index's owner word, 0 where no object holds it (owner words start at 1).
+     owners: [Box<[u64]>; 2],
+@@ -278,15 +281,20 @@ pub(crate) struct Grants {
+ 
+ impl Grants {
+     pub(crate) fn new() -> Grants {
++        Self::with_sizes(ArraySizes::FULL)
++    }
++
++    pub(crate) fn with_sizes(sizes: ArraySizes) -> Grants {
+         Grants {
+-            granted: [Bits::new(TEXTURES), Bits::new(SAMPLERS)],
++            sizes,
++            granted: [Bits::new(sizes.textures), Bits::new(sizes.samplers)],
+             owners: [
+-                vec![0; TEXTURES as usize].into_boxed_slice(),
+-                vec![0; SAMPLERS as usize].into_boxed_slice(),
++                vec![0; sizes.textures as usize].into_boxed_slice(),
++                vec![0; sizes.samplers as usize].into_boxed_slice(),
+             ],
+             last: 0,
+-            variants: (SAMPLERS..SAMPLER_ELEMENTS).rev().collect(),
+-            runs: (TEXTURES..TEXTURES + LEVEL_ELEMENTS)
++            variants: (sizes.samplers..sizes.sampler_elements()).rev().collect(),
++            runs: (sizes.storage_textures..sizes.storage_textures + sizes.level_elements)
+                 .step_by(LEVEL_RUN as usize)
+                 .rev()
+                 .collect(),
+@@ -295,6 +303,13 @@ impl Grants {
+         }
+     }
+ 
++    fn range(&self, class: IndexClass) -> Range<u32> {
++        match class {
++            IndexClass::Texture => 1..self.sizes.textures,
++            IndexClass::Sampler => 1..self.sizes.samplers,
++        }
++    }
++
+     fn bit(&self, class: IndexClass, index: u32) -> bool {
+         self.granted[class.slot()].get(index)
+     }
+@@ -307,7 +322,7 @@ impl Grants {
+     /// from now, and an object there before no longer does, as Metal's later texture at a
+     /// resource ID takes the ID.
+     pub(crate) fn place(&mut self, class: IndexClass, index: u32) -> Result<Placed, Error> {
+-        if !class.range().contains(&index) || !self.bit(class, index) {
++        if !self.range(class).contains(&index) || !self.bit(class, index) {
+             return Err(Error::Refused(Refusal::IndicesNotGranted { class, index }));
+         }
+         self.last += 1;
+@@ -341,7 +356,7 @@ impl Grants {
+         first: u32,
+         count: u32,
+     ) -> Result<IndexGrant, Error> {
+-        let range = class.range();
++        let range = self.range(class);
+         let inside = count > 0
+             && first >= range.start
+             && first.checked_add(count).is_some_and(|end| end <= range.end);
+@@ -825,6 +840,8 @@ pub(crate) struct Arrays {
+     /// Fallback zeroed views where `VK_EXT_robustness2::nullDescriptor` is absent.
+     fallback: Option<NullFallback>,
+     occupancy: Option<Mutex<Occupancy>>,
++    /// Element counts used for set 1's descriptor arrays.
++    sizes: ArraySizes,
+     /// Whether set 1 and set 2 were created with `UPDATE_AFTER_BIND` / `UPDATE_UNUSED_WHILE_PENDING`.
+     update_after_bind: bool,
+     /// When `update_after_bind` is false, the device's graphics/compute queue to drain before
+@@ -862,7 +879,7 @@ impl Arrays {
+     pub(crate) unsafe fn new(
+         device: &ash::Device,
+         counters: &Counters,
+-        args: (u32, bool, bool, u32, bool),
++        args: (u32, bool, bool, u32, bool, ArraySizes),
+         null_fallback: Option<(&vk::PhysicalDeviceMemoryProperties, u32)>,
+         drain_queue: Option<Arc<Mutex<vk::Queue>>>,
+     ) -> Result<Arrays, Error> {
+@@ -896,6 +913,11 @@ impl Arrays {
+         Some((self.fallback?.occupancy_buffer, offset, bytes))
+     }
+ 
++    /// Stride between a texture's primary sampled element and its second element in set 1.
++    pub(crate) fn sampled_stride(&self) -> u32 {
++        self.sizes.textures
++    }
++
+     /// Set 1, which each command buffer binds before its first pipeline, and again where the
+     /// device does not show a bound set's later writes (`Core::rebinds_arrays`).
+     pub(crate) fn set(&self) -> vk::DescriptorSet {
+@@ -1247,24 +1269,32 @@ impl Arrays {
+         let named = [
+             (second.as_ref()).map(|info| {
+                 write(self.set, SAMPLED_BINDING, sampled_type, info)
+-                    .dst_array_element(index + TEXTURES)
++                    .dst_array_element(index + self.sizes.textures)
+             }),
+             (sampled.as_ref()).map(|info| {
+                 write(self.set, SAMPLED_BINDING, sampled_type, info).dst_array_element(index)
+             }),
+-            (storage.as_ref()).map(|info| {
+-                write(self.set, STORAGE_BINDING, storage_type, info).dst_array_element(index)
+-            }),
++            (storage.as_ref())
++                .filter(|_| index < self.sizes.storage_textures)
++                .map(|info| {
++                    write(self.set, STORAGE_BINDING, storage_type, info).dst_array_element(index)
++                }),
+             (plane.as_ref())
+                 .map(|(set, info)| write(*set, 0, sampled_type, info).dst_array_element(index)),
+-            (texels.as_ref()).map(|(uniform, _)| {
+-                let ty = vk::DescriptorType::UNIFORM_TEXEL_BUFFER;
+-                texel_write(self.set, UNIFORM_TEXELS_BINDING, ty, uniform).dst_array_element(index)
+-            }),
+-            (texels.as_ref()).map(|(_, storage)| {
+-                let ty = vk::DescriptorType::STORAGE_TEXEL_BUFFER;
+-                texel_write(self.set, STORAGE_TEXELS_BINDING, ty, storage).dst_array_element(index)
+-            }),
++            (texels.as_ref())
++                .filter(|_| index < self.sizes.uniform_texels)
++                .map(|(uniform, _)| {
++                    let ty = vk::DescriptorType::UNIFORM_TEXEL_BUFFER;
++                    texel_write(self.set, UNIFORM_TEXELS_BINDING, ty, uniform)
++                        .dst_array_element(index)
++                }),
++            (texels.as_ref())
++                .filter(|_| index < self.sizes.storage_texels)
++                .map(|(_, storage)| {
++                    let ty = vk::DescriptorType::STORAGE_TEXEL_BUFFER;
++                    texel_write(self.set, STORAGE_TEXELS_BINDING, ty, storage)
++                        .dst_array_element(index)
++                }),
+         ];
+         if let Some(bits) = &mut occupancy {
+             let states = [
+@@ -1357,13 +1387,13 @@ impl Arrays {
+             (
+                 SAMPLED_BINDING,
+                 vk::DescriptorType::SAMPLED_IMAGE,
+-                SAMPLED_NULL,
++                self.sizes.sampled_null(),
+                 &sampled,
+             ),
+             (
+                 STORAGE_BINDING,
+                 vk::DescriptorType::STORAGE_IMAGE,
+-                STORAGE_NULL,
++                self.sizes.storage_null(),
+                 &storage,
+             ),
+             (0, vk::DescriptorType::SAMPLED_IMAGE, PLANE_NULL, &sampled),
+@@ -1571,7 +1601,7 @@ impl Arrays {
+     ) -> Result<u32, Error> {
+         let mut grants = lock(&self.grants);
+         let index = (grants.variants.pop()).ok_or(Error::Limit(Limit::LodClampVariants {
+-            max: SAMPLER_VARIANTS,
++            max: self.sizes.sampler_variants,
+         }))?;
+         // SAFETY: the caller's contract; no variant held the element, so no work uses it, and the
+         // lock is held.
+@@ -1617,7 +1647,7 @@ impl Arrays {
+     ) -> Result<u32, Error> {
+         let mut grants = lock(&self.grants);
+         let first = (grants.runs.pop()).ok_or(Error::Limit(Limit::LevelElements {
+-            max: LEVEL_ELEMENTS / LEVEL_RUN,
++            max: self.sizes.level_elements / LEVEL_RUN,
+         }))?;
+         counters.rise(Gauge::LevelElements);
+         // SAFETY: the caller's contract; no texture held the run, so no work uses it, and the
+@@ -1926,7 +1956,8 @@ impl Made {
+         &mut self,
+         device: &ash::Device,
+         counters: &Counters,
+-        (buffers, planes, inputs, mut fetch_elements, update_after_bind): (u32, bool, bool, u32, bool),
++        (buffers, planes, inputs, mut fetch_elements, update_after_bind, array_sizes):
++            (u32, bool, bool, u32, bool, ArraySizes),
+         null_fallback: Option<(&vk::PhysicalDeviceMemoryProperties, u32)>,
+         drain_queue: Option<Arc<Mutex<vk::Queue>>>,
+     ) -> Result<Arrays, Error> {
+@@ -1942,7 +1973,7 @@ impl Made {
+         // (the floor's). Fall back to no fetch tail if layout support refuses the extra slots.
+         let occupancy = null_fallback.is_some();
+         let make_layout = |fetch| {
+-            let mut counts = layout_counts();
++            let mut counts = layout_counts_for(array_sizes);
+             counts[SAMPLED_BINDING as usize] += fetch;
+             with_arrays_layout(counts, occupancy, update_after_bind, |info| unsafe {
+                 supported(device, info, 1)?;
+@@ -2009,23 +2040,23 @@ impl Made {
+         let mut sizes = vec![
+             vk::DescriptorPoolSize {
+                 ty: vk::DescriptorType::SAMPLED_IMAGE,
+-                descriptor_count: SAMPLED_ELEMENTS + fetch_elements,
++                descriptor_count: array_sizes.sampled_elements() + fetch_elements,
+             },
+             vk::DescriptorPoolSize {
+                 ty: vk::DescriptorType::STORAGE_IMAGE,
+-                descriptor_count: TEXTURES + LEVEL_ELEMENTS,
++                descriptor_count: array_sizes.storage_elements(),
+             },
+             vk::DescriptorPoolSize {
+                 ty: vk::DescriptorType::SAMPLER,
+-                descriptor_count: SAMPLER_ARRAYS * SAMPLER_ELEMENTS,
++                descriptor_count: array_sizes.sampler_descriptors(),
+             },
+             vk::DescriptorPoolSize {
+                 ty: vk::DescriptorType::UNIFORM_TEXEL_BUFFER,
+-                descriptor_count: TEXTURES,
++                descriptor_count: array_sizes.uniform_texels,
+             },
+             vk::DescriptorPoolSize {
+                 ty: vk::DescriptorType::STORAGE_TEXEL_BUFFER,
+-                descriptor_count: TEXTURES,
++                descriptor_count: array_sizes.storage_texels,
+             },
+         ];
+         if occupancy {
+@@ -2079,9 +2110,20 @@ impl Made {
+             self.fallback = Some(unsafe { NullFallback::new(device, memory, queue_family) }?);
+         }
+         // SAFETY: the set is the device's and no command buffer uses it yet.
+-        unsafe { fill(device, set, plain, compare, fetch_elements, self.fallback) };
+-        let mut grants = Grants::new();
+-        grants.fetches = (SAMPLED_ELEMENTS..SAMPLED_ELEMENTS + fetch_elements)
++        unsafe {
++            fill(
++                device,
++                set,
++                plain,
++                compare,
++                fetch_elements,
++                array_sizes,
++                self.fallback,
++            )
++        };
++        let mut grants = Grants::with_sizes(array_sizes);
++        let sampled_base = array_sizes.sampled_elements();
++        grants.fetches = (sampled_base..sampled_base + fetch_elements)
+             .rev()
+             .collect();
+         Ok(Arrays {
+@@ -2096,13 +2138,14 @@ impl Made {
+             plain,
+             compare,
+             fallback: self.fallback,
++            sizes: array_sizes,
+             update_after_bind,
+             drain_queue,
+             writes: AtomicU64::new(0),
+             fetch_elements,
+             grants: Mutex::new(grants),
+             samplers: Mutex::new(
+-                vec![[plain, compare, plain]; SAMPLER_ELEMENTS as usize].into_boxed_slice(),
++                vec![[plain, compare, plain]; array_sizes.sampler_elements() as usize].into_boxed_slice(),
+             ),
+             #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+             calls: Mutex::new(Vec::new()),
+@@ -2369,13 +2412,20 @@ const NULL_SAMPLED: Sampled = (
+ /// array's [`SAMPLED_ELEMENTS`], the storage-texture array's level elements past its textures,
+ /// each sampler array's [`SAMPLER_ELEMENTS`], its variant elements past the [`SAMPLERS`] a
+ /// pipeline's layout names.
++#[allow(dead_code)]
+ pub(crate) fn layout_counts() -> [u32; 7] {
++    layout_counts_for(ArraySizes::FULL)
++}
++
++pub(crate) fn layout_counts_for(sizes: ArraySizes) -> [u32; 7] {
+     let mut counts = BINDINGS.map(|(_, _, count)| count);
+-    counts[SAMPLED_BINDING as usize] = SAMPLED_ELEMENTS;
+-    counts[STORAGE_BINDING as usize] = TEXTURES + LEVEL_ELEMENTS;
++    counts[SAMPLED_BINDING as usize] = sizes.sampled_elements();
++    counts[STORAGE_BINDING as usize] = sizes.storage_elements();
+     for array in 0..SAMPLER_ARRAYS {
+-        counts[(FIRST_SAMPLER_BINDING + array) as usize] = SAMPLER_ELEMENTS;
++        counts[(FIRST_SAMPLER_BINDING + array) as usize] = sizes.sampler_elements();
+     }
++    counts[UNIFORM_TEXELS_BINDING as usize] = sizes.uniform_texels;
++    counts[STORAGE_TEXELS_BINDING as usize] = sizes.storage_texels;
+     counts
+ }
+ 
+@@ -2394,6 +2444,7 @@ unsafe fn fill(
+     plain: vk::Sampler,
+     compare: vk::Sampler,
+     fetch_elements: u32,
++    sizes: ArraySizes,
+     fallback: Option<NullFallback>,
+ ) {
+     let null_sampled = fallback.map_or(vk::ImageView::null(), |f| f.sampled_view);
+@@ -2403,19 +2454,20 @@ unsafe fn fill(
+         vk::DescriptorImageInfo::default()
+             .image_view(null_sampled)
+             .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+-        (SAMPLED_ELEMENTS + fetch_elements) as usize
++        (sizes.sampled_elements() + fetch_elements) as usize
+     ];
+     let storage = vec![
+         vk::DescriptorImageInfo::default()
+             .image_view(null_storage)
+             .image_layout(vk::ImageLayout::GENERAL);
+-        (TEXTURES + LEVEL_ELEMENTS) as usize
++        sizes.storage_elements() as usize
+     ];
+     let samplers = |sampler| {
+-        vec![vk::DescriptorImageInfo::default().sampler(sampler); SAMPLER_ELEMENTS as usize]
++        vec![vk::DescriptorImageInfo::default().sampler(sampler); sizes.sampler_elements() as usize]
+     };
+     let (plains, compares) = (samplers(plain), samplers(compare));
+-    let texels = vec![null_texel; TEXTURES as usize];
++    let uniform_texels = vec![null_texel; sizes.uniform_texels as usize];
++    let storage_texels = vec![null_texel; sizes.storage_texels as usize];
+     let occ_info = fallback.map(|f| {
+         [vk::DescriptorBufferInfo::default()
+             .buffer(f.occupancy_buffer)
+@@ -2457,13 +2509,13 @@ unsafe fn fill(
+             set,
+             UNIFORM_TEXELS_BINDING,
+             vk::DescriptorType::UNIFORM_TEXEL_BUFFER,
+-            &texels,
++            &uniform_texels,
+         ),
+         texel_write(
+             set,
+             STORAGE_TEXELS_BINDING,
+             vk::DescriptorType::STORAGE_TEXEL_BUFFER,
+-            &texels,
++            &storage_texels,
+         ),
+     ];
+     if let Some(occ_info) = occ_info.as_ref() {
+diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+index c5ebeda86ac8f090902a18fe575ea6e2cab1362a..5a638446e1f260ae10186145965d09db2327fe2f 100644
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -2623,6 +2623,7 @@ unsafe fn objects(
+             inputs,
+             fetch_elements,
+             capabilities.update_after_bind,
++            capabilities.array_sizes,
+         );
+         let null_fallback = (capabilities.features.robustness2.null_descriptor != vk::TRUE)
+             .then_some((&capabilities.memory, capabilities.queue_family));
+diff --git a/crates/metal2vulkan-runtime/src/floor.rs b/crates/metal2vulkan-runtime/src/floor.rs
+index fad804711f43d6792aab6775699c9d4e425020b8..97478ba322ccb136622c313fcb33dbbe655903b3 100644
+--- a/crates/metal2vulkan-runtime/src/floor.rs
++++ b/crates/metal2vulkan-runtime/src/floor.rs
+@@ -1069,7 +1069,7 @@ pub(crate) fn small() -> bool {
+ 
+ /// A compute workgroup's threads, in all and along each of the first two axes, under the
+ /// small floor ([`small`]).
+-pub(crate) const SMALL_WORKGROUP: u32 = 512;
++pub(crate) const SMALL_WORKGROUP: u32 = 384;
+ 
+ /// The one feature of [`REQUIRED`] that the small floor ([`small`]) does without, by its
+ /// Vulkan name: enabled where the device reports it, as ever.
+@@ -1088,6 +1088,74 @@ pub(crate) const SMALL_WITHOUT_UAB: &[&str] = &[
+     "descriptorBindingStorageTexelBufferUpdateAfterBind",
+ ];
+ 
++/// Element counts for set 1's descriptor arrays. Full mode is used on all devices that meet the
++/// normal floor or the full non-UAB small floor; compact non-UAB mode fits Bifrost-class drivers
++/// (such as Mesa PanVK on Mali-G52) whose per-set hardware limits are smaller than `TEXTURES`.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(crate) struct ArraySizes {
++    pub(crate) textures: u32,
++    pub(crate) storage_textures: u32,
++    pub(crate) level_elements: u32,
++    pub(crate) uniform_texels: u32,
++    pub(crate) storage_texels: u32,
++    pub(crate) samplers: u32,
++    pub(crate) sampler_variants: u32,
++}
++
++impl ArraySizes {
++    pub(crate) const FULL: Self = Self {
++        textures: TEXTURES,
++        storage_textures: TEXTURES,
++        level_elements: LEVEL_ELEMENTS,
++        uniform_texels: TEXTURES,
++        storage_texels: TEXTURES,
++        samplers: SAMPLERS,
++        sampler_variants: SAMPLER_VARIANTS,
++    };
++
++    pub(crate) const COMPACT_NON_UAB: Self = Self {
++        textures: 4_096,
++        storage_textures: 128,
++        level_elements: 64,
++        uniform_texels: 4_096,
++        storage_texels: 64,
++        samplers: SAMPLERS,
++        sampler_variants: 256,
++    };
++
++    pub(crate) const fn sampled_elements(self) -> u32 {
++        2 * self.textures
++    }
++
++    pub(crate) const fn storage_elements(self) -> u32 {
++        self.storage_textures + self.level_elements
++    }
++
++    pub(crate) const fn sampler_elements(self) -> u32 {
++        self.samplers + self.sampler_variants
++    }
++
++    pub(crate) const fn sampled_descriptors(self) -> u32 {
++        self.sampled_elements() + self.uniform_texels
++    }
++
++    pub(crate) const fn storage_descriptors(self) -> u32 {
++        self.storage_elements() + self.storage_texels
++    }
++
++    pub(crate) const fn sampler_descriptors(self) -> u32 {
++        SAMPLER_ARRAYS * self.sampler_elements()
++    }
++
++    pub(crate) const fn sampled_null(self) -> u32 {
++        self.textures
++    }
++
++    pub(crate) const fn storage_null(self) -> u32 {
++        self.storage_textures + self.level_elements - 1
++    }
++}
++
+ /// The feature device creation enables where the device reports it, for a vertex or
+ /// post-tessellation vertex function's `[[clip_distance]]` and the render encoder's depth-range
+ /// folding twin; the translator refuses clip distances on a device without it and the encoder
+@@ -1750,6 +1818,9 @@ pub struct Capabilities {
+     /// `UPDATE_UNUSED_WHILE_PENDING`. True on every device under the normal floor; may be false
+     /// under the small floor ([`small`]) on devices that lack those Vulkan 1.2 features.
+     pub update_after_bind: bool,
++    /// Element counts chosen for set 1's descriptor arrays (`ArraySizes::FULL` on normal devices,
++    /// or `ArraySizes::COMPACT_NON_UAB` on small-floor non-UAB devices with smaller set limits).
++    pub(crate) array_sizes: ArraySizes,
+ }
+ 
+ impl Capabilities {
+@@ -1791,6 +1862,7 @@ impl std::fmt::Debug for Capabilities {
+             indirect_commands,
+             constant_views,
+             update_after_bind,
++            array_sizes,
+             features: _,
+             memory: _,
+         } = self;
+@@ -1824,6 +1896,7 @@ impl std::fmt::Debug for Capabilities {
+             .field("indirect_commands", indirect_commands)
+             .field("constant_views", constant_views)
+             .field("update_after_bind", update_after_bind)
++            .field("array_sizes", array_sizes)
+             .finish_non_exhaustive()
+     }
+ }
+@@ -2215,17 +2288,26 @@ pub(crate) fn decide_under(device: &Queried, small: bool) -> Result<Capabilities
+             });
+         }
+     }
+-    let checked_limits: Vec<(&'static str, u32, u32)> = if non_uab_small {
+-        non_uab_limits(device).into_iter().collect()
+-    } else {
+-        limits(device).into_iter().collect()
+-    };
+-    for (name, value, needed) in checked_limits {
+-        let needed = if small && name.starts_with("maxComputeWorkGroup") {
++    let limit_needed = |name: &'static str, needed: u32| {
++        if small && name.starts_with("maxComputeWorkGroup") {
+             needed.min(SMALL_WORKGROUP)
+         } else {
+             needed
+-        };
++        }
++    };
++    let (array_sizes, checked_limits): (ArraySizes, Vec<(&'static str, u32, u32)>) = if non_uab_small
++    {
++        let full = non_uab_limits(device);
++        if full.iter().all(|&(name, value, needed)| value >= limit_needed(name, needed)) {
++            (ArraySizes::FULL, full.into_iter().collect())
++        } else {
++            (ArraySizes::COMPACT_NON_UAB, compact_non_uab_limits(device).into_iter().collect())
++        }
++    } else {
++        (ArraySizes::FULL, limits(device).into_iter().collect())
++    };
++    for (name, value, needed) in checked_limits {
++        let needed = limit_needed(name, needed);
+         if value < needed {
+             missing.push(Missing::Limit {
+                 name,
+@@ -2446,6 +2528,7 @@ pub(crate) fn decide_under(device: &Queried, small: bool) -> Result<Capabilities
+         indirect_commands,
+         constant_views: kernel_buffers_fit(device, 2 * KERNEL_BUFFER_BINDINGS),
+         update_after_bind,
++        array_sizes,
+     })
+ }
+ 
+@@ -2845,6 +2928,96 @@ pub(crate) fn non_uab_limits(device: &Queried) -> [(&'static str, u32, u32); 16]
+     ]
+ }
+ 
++/// Compact non-UAB limits checked under the small floor when a device lacks update-after-bind
++/// descriptor features and its per-set/per-stage limits are below the full 65,536-element arrays
++/// (for example Mesa PanVK on Bifrost v7 / Mali-G52).
++pub(crate) fn compact_non_uab_limits(device: &Queried) -> [(&'static str, u32, u32); 16] {
++    let limits = &device.limits;
++    let sizes = ArraySizes::COMPACT_NON_UAB;
++    [
++        (
++            "maxPerStageDescriptorSampledImages",
++            limits.max_per_stage_descriptor_sampled_images,
++            128,
++        ),
++        (
++            "maxDescriptorSetSampledImages",
++            limits.max_descriptor_set_sampled_images,
++            sizes.sampled_descriptors(),
++        ),
++        (
++            "maxPerStageDescriptorStorageImages",
++            limits.max_per_stage_descriptor_storage_images,
++            16,
++        ),
++        (
++            "maxDescriptorSetStorageImages",
++            limits.max_descriptor_set_storage_images,
++            sizes.storage_descriptors(),
++        ),
++        (
++            "maxPerStageDescriptorSamplers",
++            limits.max_per_stage_descriptor_samplers,
++            64,
++        ),
++        (
++            "maxDescriptorSetSamplers",
++            limits.max_descriptor_set_samplers,
++            sizes.sampler_descriptors(),
++        ),
++        (
++            "maxSamplerAllocationCount",
++            limits.max_sampler_allocation_count,
++            sizes.samplers,
++        ),
++        (
++            "maxPerStageResources",
++            limits.max_per_stage_resources,
++            256,
++        ),
++        (
++            "maxComputeWorkGroupInvocations",
++            limits.max_compute_work_group_invocations,
++            WORKGROUP_INVOCATIONS,
++        ),
++        (
++            "maxComputeWorkGroupSize[0]",
++            limits.max_compute_work_group_size[0],
++            WORKGROUP_SIZE[0],
++        ),
++        (
++            "maxComputeWorkGroupSize[1]",
++            limits.max_compute_work_group_size[1],
++            WORKGROUP_SIZE[1],
++        ),
++        (
++            "maxComputeWorkGroupSize[2]",
++            limits.max_compute_work_group_size[2],
++            WORKGROUP_SIZE[2],
++        ),
++        (
++            "timestampComputeAndGraphics",
++            limits.timestamp_compute_and_graphics,
++            vk::TRUE,
++        ),
++        (
++            "standardSampleLocations",
++            limits.standard_sample_locations,
++            vk::TRUE,
++        ),
++        (
++            "maxColorAttachments",
++            limits.max_color_attachments,
++            crate::pass::MAX_COLOR_ATTACHMENTS as u32,
++        ),
++        (
++            "maxFragmentOutputAttachments",
++            limits.max_fragment_output_attachments,
++            crate::pass::MAX_COLOR_ATTACHMENTS as u32,
++        ),
++    ]
++}
++
+ /// A member's Vulkan name from ash's spelling: `buffer_device_address` is `bufferDeviceAddress`.
+ pub(crate) fn vulkan_name(member: &str) -> String {
+     let mut name = String::with_capacity(member.len());
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index 6657cb25637d14dda163e8cd367168a96d6ba46e..9cc8fe006c26e4c53059890b369a2d35bc0c2ffb 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -1957,7 +1957,7 @@ fn begin(
+                 None if y.halved => YCbCrDraw::LoadRgb84202p,
+                 None => YCbCrDraw::LoadRgb84442p,
+             })?;
+-            let luma = y.element - crate::floor::TEXTURES;
++            let luma = y.element - core.arrays.sampled_stride();
+             y.blocks[0] = block(building, luma, y.halved.then_some(y.planes[1].extent))?;
+             planes_in = true;
+         }
+diff --git a/crates/metal2vulkan-runtime/src/tests/arrays.rs b/crates/metal2vulkan-runtime/src/tests/arrays.rs
+index 57e4c9f811a7863df1201a5434ee55ec8234a6d8..2685ef4303f9a1ea1e1c7be9401061177899e587 100644
+--- a/crates/metal2vulkan-runtime/src/tests/arrays.rs
++++ b/crates/metal2vulkan-runtime/src/tests/arrays.rs
+@@ -534,7 +534,14 @@ mod on_device {
+             let planes = core.translator.profile().second_planes();
+             let inputs = core.inputs_layout.is_some();
+             assert_eq!(inputs, core.use_inputs(1) || core.use_inputs(4), "{name}");
+-            let made = (buffers, planes, inputs, core.arrays.fetch_elements, true);
++            let made = (
++                buffers,
++                planes,
++                inputs,
++                core.arrays.fetch_elements,
++                true,
++                crate::floor::ArraySizes::FULL,
++            );
+             let memory = unsafe {
+                 core.instance
+                     .vk()
+diff --git a/crates/metal2vulkan-runtime/src/tests/floor.rs b/crates/metal2vulkan-runtime/src/tests/floor.rs
+index 90e4d7e78a37599b52bc9c6a1ed3c971bf1d59bf..079df7f23cb51a6da110e8cbb855c2e9605db713 100644
+--- a/crates/metal2vulkan-runtime/src/tests/floor.rs
++++ b/crates/metal2vulkan-runtime/src/tests/floor.rs
+@@ -585,9 +585,9 @@ fn the_small_floor_enables_the_layer_output_where_reported_and_is_the_floor_othe
+     let capabilities =
+         crate::floor::decide_under(&at_the_floor(), true).unwrap_or_else(|below| panic!("{below}"));
+     assert_eq!(capabilities.features.vulkan12.shader_output_layer, vk::TRUE);
+-    // Workgroups under 512 are under it too, and so is everything else the floor asks for.
++    // Workgroups under 384 are under it too, and so is everything else the floor asks for.
+     let mut device = under_the_floor_as_a_g78();
+-    device.limits.max_compute_work_group_invocations = 511;
++    device.limits.max_compute_work_group_invocations = 383;
+     assert!(crate::floor::decide_under(&device, true).is_err());
+     let mut device = under_the_floor_as_a_g78();
+     device.features.core.shader_int64 = vk::FALSE;
+@@ -625,6 +625,20 @@ fn under_the_floor_as_panvk_g52() -> Queried {
+     device
+ }
+ 
++fn under_the_floor_as_real_panvk_g52_mc2() -> Queried {
++    let mut device = under_the_floor_as_panvk_g52();
++    device.limits.max_per_stage_descriptor_sampled_images = 256;
++    device.limits.max_descriptor_set_sampled_images = 65_535;
++    device.limits.max_per_stage_descriptor_storage_images = 32;
++    device.limits.max_descriptor_set_storage_images = 256;
++    device.limits.max_per_stage_descriptor_samplers = 128;
++    device.limits.max_descriptor_set_samplers = 65_535;
++    device.limits.max_per_stage_resources = 712;
++    device.limits.max_compute_work_group_invocations = 384;
++    device.limits.max_compute_work_group_size = [384, 384, 64];
++    device
++}
++
+ #[test]
+ fn the_small_floor_takes_a_device_without_update_after_bind_when_non_uab_limits_fit() {
+     let device = under_the_floor_as_panvk_g52();
+@@ -632,6 +646,7 @@ fn the_small_floor_takes_a_device_without_update_after_bind_when_non_uab_limits_
+     let capabilities =
+         crate::floor::decide_under(&device, true).unwrap_or_else(|below| panic!("{below}"));
+     assert!(!capabilities.update_after_bind);
++    assert_eq!(capabilities.array_sizes, crate::floor::ArraySizes::FULL);
+     assert_eq!(
+         capabilities
+             .features
+@@ -646,14 +661,30 @@ fn the_small_floor_takes_a_device_without_update_after_bind_when_non_uab_limits_
+             .descriptor_binding_sampled_image_update_after_bind,
+         vk::FALSE
+     );
+-    // Standard descriptor limits are still enforced on the non-UAB small floor.
+-    let mut short = under_the_floor_as_panvk_g52();
+-    short.limits.max_per_stage_descriptor_sampled_images = 3 * 65_536 - 1;
++}
++
++#[test]
++fn the_small_floor_takes_panvk_g52_mc2_with_compact_non_uab_arrays() {
++    let device = under_the_floor_as_real_panvk_g52_mc2();
++    assert!(crate::floor::decide_under(&device, false).is_err());
++    let capabilities =
++        crate::floor::decide_under(&device, true).unwrap_or_else(|below| panic!("{below}"));
++    assert!(!capabilities.update_after_bind);
++    assert_eq!(
++        capabilities.array_sizes,
++        crate::floor::ArraySizes::COMPACT_NON_UAB
++    );
++    // Below the compact non-UAB floor is still refused.
++    let mut short = under_the_floor_as_real_panvk_g52_mc2();
++    short.limits.max_descriptor_set_storage_images = 255;
+     let below = crate::floor::decide_under(&short, true).expect_err("short sampled limit");
+     assert!(
+-        below.to_string().contains("maxPerStageDescriptorSampledImages"),
++        below.to_string().contains("maxDescriptorSetStorageImages"),
+         "{below}"
+     );
++    let mut short_wg = under_the_floor_as_real_panvk_g52_mc2();
++    short_wg.limits.max_compute_work_group_invocations = 383;
++    assert!(crate::floor::decide_under(&short_wg, true).is_err());
+ }
+ 
+ #[test]
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index bd9f14f30ad5fd7012ed61304140208758d5f2d5..41fc7fea8c481d97a7be9d4e55ee09eab12393b7 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -10117,7 +10117,7 @@ pub(crate) trait TextureObject {
+             };
+             *made = Some(view);
+         }
+-        Ok(Some(at.0 + crate::floor::TEXTURES))
++        Ok(Some(at.0 + core.arrays.sampled_stride()))
+     }
+ 
+     /// Whether its image takes the depth and stencil attachment usage: the runtime's own draws
+@@ -10164,7 +10164,7 @@ pub(crate) trait TextureObject {
+     fn second_resource_id(&self) -> ResourceId {
+         match self.object().fetch_index() {
+             Some((index, _)) => ResourceId {
+-                index: index + crate::floor::TEXTURES,
++                index: index + self.object().core.arrays.sampled_stride(),
+                 word: self.object().word,
+             },
+             None => ResourceId::default(),
+@@ -12172,7 +12172,7 @@ impl Buffer {
+         // has an index, which a texture shaders reach takes (`texture_answered` refuses one
+         // without, so no texture without one is made).
+         let floats = (index.filter(|_| renders)).map(|at| Floats {
+-            element: at + crate::floor::TEXTURES,
++            element: at + device.core().arrays.sampled_stride(),
+             made: Mutex::new(None),
+         });
+         let answered = Answered {

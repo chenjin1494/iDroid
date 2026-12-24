@@ -37,10 +37,13 @@ sed -e '/^<rect /d' -e 's/width="400" height="400"/width="1024" height="1024"/' 
   site/idroid-logo.svg > "$O/Logo.svg"
 sed '/#F5F5F7/d' "$O/Logo.svg" > "$icon/Assets/Robot.svg"
 sed '/#3DDC84/d' "$O/Logo.svg" > "$icon/Assets/Details.svg"
-xcrun actool "$icon" --compile "$app" --platform iphoneos --minimum-deployment-target 26.0 \
+if xcrun actool "$icon" --compile "$app" --platform iphoneos --minimum-deployment-target 26.0 \
   --target-device iphone --target-device ipad --app-icon AppIcon \
-  --output-partial-info-plist "$O/icons.plist"
-/usr/libexec/PlistBuddy -c "Merge $O/icons.plist" "$app/Info.plist"
+  --output-partial-info-plist "$O/icons.plist"; then
+  /usr/libexec/PlistBuddy -c "Merge $O/icons.plist" "$app/Info.plist"
+else
+  echo "build-installer.sh: warning: actool skipped (no iOS simulator runtime installed)" >&2
+fi
 cp guest/share/Extension.plist "$ext/Info.plist"
 build_share() {
   xcrun -sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.0 -O1 -Wall -fobjc-arc \

@@ -1,0 +1,1070 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: chenjin1494 <chenjin1494@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 15:22:19 +0800
+Subject: [PATCH] Support non-UpdateAfterBind descriptor arrays under small
+ floor
+
+Allow devices under M2V_SMALL_FLOOR that lack UpdateAfterBind and UpdateUnusedWhilePending to run set 1 and set 2 without UPDATE_AFTER_BIND flags, checking standard descriptor limits, draining the queue before host descriptor updates, and rebinding descriptor sets after writes.
+
+Upstream-Status: Pending
+Signed-off-by: chenjin1494 <chenjin1494@users.noreply.github.com>
+---
+ crates/metal2vulkan-runtime/src/arrays.rs     | 102 +++++++++---
+ crates/metal2vulkan-runtime/src/device.rs     |  22 ++-
+ crates/metal2vulkan-runtime/src/floor.rs      | 146 +++++++++++++++++-
+ .../metal2vulkan-runtime/src/tests/arrays.rs  |  10 +-
+ .../metal2vulkan-runtime/src/tests/floor.rs   |  62 ++++++++
+ .../src/candidate/platform/profiles.rs        |   1 +
+ crates/metal2vulkan/src/device/derive.rs      |   6 +
+ crates/metal2vulkan/src/device/description.rs |   9 ++
+ crates/metal2vulkan/src/device/metal.rs       |   4 +-
+ crates/metal2vulkan/src/device/profile.rs     |  75 ++++++---
+ crates/metal2vulkan/src/lower/sampler/mod.rs  |  17 +-
+ crates/metal2vulkan/src/lower/texture/slot.rs |  37 +++--
+ crates/metal2vulkan/src/pipeline/compile.rs   |   4 +-
+ crates/metal2vulkan/src/pipeline/link.rs      |  34 +++-
+ crates/metal2vulkan/tests/api_signatures.tsv  |   2 +
+ 15 files changed, 437 insertions(+), 94 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/arrays.rs b/crates/metal2vulkan-runtime/src/arrays.rs
+index 5ff4a059d76e1c14f352dcaca836341bfa2a51ba..f0762d8d360f78364fa8b86ebddc059823a63bf9 100644
+--- a/crates/metal2vulkan-runtime/src/arrays.rs
++++ b/crates/metal2vulkan-runtime/src/arrays.rs
+@@ -91,7 +91,7 @@ use metal2vulkan::pipeline::{
+ };
+ use std::ops::Range;
+ use std::sync::atomic::{AtomicU64, Ordering};
+-use std::sync::Mutex;
++use std::sync::{Arc, Mutex};
+ 
+ /// A sampled element's view and the layout its image is in whenever work samples it.
+ pub(crate) type Sampled = (vk::ImageView, vk::ImageLayout);
+@@ -825,6 +825,12 @@ pub(crate) struct Arrays {
+     /// Fallback zeroed views where `VK_EXT_robustness2::nullDescriptor` is absent.
+     fallback: Option<NullFallback>,
+     occupancy: Option<Mutex<Occupancy>>,
++    /// Whether set 1 and set 2 were created with `UPDATE_AFTER_BIND` / `UPDATE_UNUSED_WHILE_PENDING`.
++    update_after_bind: bool,
++    /// When `update_after_bind` is false, the device's graphics/compute queue to drain before
++    /// mutating set 1 or set 2 via `vkUpdateDescriptorSets`, so no pending command buffer uses
++    /// the descriptor set during the host write.
++    drain_queue: Option<Arc<Mutex<vk::Queue>>>,
+     /// How many times an element of set 1 or set 2 was written ([`Arrays::writes`]).
+     writes: AtomicU64,
+     pub(crate) grants: Mutex<Grants>,
+@@ -856,12 +862,13 @@ impl Arrays {
+     pub(crate) unsafe fn new(
+         device: &ash::Device,
+         counters: &Counters,
+-        args: (u32, bool, bool, u32),
++        args: (u32, bool, bool, u32, bool),
+         null_fallback: Option<(&vk::PhysicalDeviceMemoryProperties, u32)>,
++        drain_queue: Option<Arc<Mutex<vk::Queue>>>,
+     ) -> Result<Arrays, Error> {
+         let mut made = Made::default();
+         // SAFETY: the caller's contract; what was made is destroyed where a later step fails.
+-        let arrays = unsafe { made.make(device, counters, args, null_fallback) };
++        let arrays = unsafe { made.make(device, counters, args, null_fallback, drain_queue) };
+         if arrays.is_err() {
+             // SAFETY: nothing else holds what was made.
+             unsafe { made.destroy(device, counters) };
+@@ -969,7 +976,14 @@ impl Arrays {
+             return Ok(Some(set));
+         }
+         // SAFETY: the caller's contract; the layout is the device's.
+-        let (pool, set) = unsafe { make_plane_set(device, layout, self.null_sampled()) }?;
++        let (pool, set) = unsafe {
++            make_plane_set(
++                device,
++                layout,
++                self.null_sampled(),
++                self.update_after_bind,
++            )
++        }?;
+         counters.rise(Gauge::SecondPlaneSets);
+         *planes = Some((pool, set));
+         Ok(Some(set))
+@@ -1369,6 +1383,12 @@ impl Arrays {
+         }
+         #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+         self.record(writes);
++        if let Some(queue) = &self.drain_queue {
++            let queue = lock(queue);
++            // SAFETY: the device and queue are live; draining before host descriptor writes avoids
++            // mutating a set referenced by pending work when UPDATE_UNUSED_WHILE_PENDING is absent.
++            let _ = unsafe { device.queue_wait_idle(*queue) };
++        }
+         // SAFETY: the caller's contract; no shader reads a null element, and only this call, under
+         // the grants' lock, writes it.
+         unsafe { device.update_descriptor_sets(writes, &[]) };
+@@ -1906,8 +1926,9 @@ impl Made {
+         &mut self,
+         device: &ash::Device,
+         counters: &Counters,
+-        (buffers, planes, inputs, mut fetch_elements): (u32, bool, bool, u32),
++        (buffers, planes, inputs, mut fetch_elements, update_after_bind): (u32, bool, bool, u32, bool),
+         null_fallback: Option<(&vk::PhysicalDeviceMemoryProperties, u32)>,
++        drain_queue: Option<Arc<Mutex<vk::Queue>>>,
+     ) -> Result<Arrays, Error> {
+         let bindings = buffer_bindings(buffers);
+         let first = vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings);
+@@ -1923,7 +1944,7 @@ impl Made {
+         let make_layout = |fetch| {
+             let mut counts = layout_counts();
+             counts[SAMPLED_BINDING as usize] += fetch;
+-            with_arrays_layout(counts, occupancy, |info| unsafe {
++            with_arrays_layout(counts, occupancy, update_after_bind, |info| unsafe {
+                 supported(device, info, 1)?;
+                 device
+                     .create_descriptor_set_layout(info, None)
+@@ -1944,11 +1965,13 @@ impl Made {
+             // SAFETY: the device is live, with the sampled-image update-after-bind feature (the
+             // floor's).
+             self.planes_layout = unsafe {
+-                with_planes_layout(|info| match supported(device, info, SECOND_PLANE_SET) {
+-                    Ok(()) => (device.create_descriptor_set_layout(info, None))
+-                        .map(Some)
+-                        .map_err(Error::vulkan("vkCreateDescriptorSetLayout")),
+-                    Err(_) => Ok(None),
++                with_planes_layout(update_after_bind, |info| {
++                    match supported(device, info, SECOND_PLANE_SET) {
++                        Ok(()) => (device.create_descriptor_set_layout(info, None))
++                            .map(Some)
++                            .map_err(Error::vulkan("vkCreateDescriptorSetLayout")),
++                        Err(_) => Ok(None),
++                    }
+                 })
+             }?;
+         }
+@@ -2011,8 +2034,13 @@ impl Made {
+                 descriptor_count: 1,
+             });
+         }
++        let pool_flags = if update_after_bind {
++            vk::DescriptorPoolCreateFlags::UPDATE_AFTER_BIND
++        } else {
++            vk::DescriptorPoolCreateFlags::empty()
++        };
+         let info = vk::DescriptorPoolCreateInfo::default()
+-            .flags(vk::DescriptorPoolCreateFlags::UPDATE_AFTER_BIND)
++            .flags(pool_flags)
+             .max_sets(1)
+             .pool_sizes(&sizes);
+         // SAFETY: the device is live.
+@@ -2068,6 +2096,8 @@ impl Made {
+             plain,
+             compare,
+             fallback: self.fallback,
++            update_after_bind,
++            drain_queue,
+             writes: AtomicU64::new(0),
+             fetch_elements,
+             grants: Mutex::new(grants),
+@@ -2143,6 +2173,7 @@ pub(crate) fn buffer_bindings(count: u32) -> Vec<vk::DescriptorSetLayoutBinding<
+ pub(crate) fn with_arrays_layout<R>(
+     counts: [u32; 7],
+     occupancy: bool,
++    update_after_bind: bool,
+     f: impl FnOnce(&vk::DescriptorSetLayoutCreateInfo) -> R,
+ ) -> R {
+     let mut bindings = Vec::with_capacity(7 + usize::from(occupancy));
+@@ -2156,12 +2187,14 @@ pub(crate) fn with_arrays_layout<R>(
+                 .stage_flags(vk::ShaderStageFlags::ALL),
+         );
+     }
+-    let mut flags = vec![
++    let binding_flag = if update_after_bind {
+         vk::DescriptorBindingFlags::PARTIALLY_BOUND
+             | vk::DescriptorBindingFlags::UPDATE_AFTER_BIND
+-            | vk::DescriptorBindingFlags::UPDATE_UNUSED_WHILE_PENDING;
+-        7
+-    ];
++            | vk::DescriptorBindingFlags::UPDATE_UNUSED_WHILE_PENDING
++    } else {
++        vk::DescriptorBindingFlags::PARTIALLY_BOUND
++    };
++    let mut flags = vec![binding_flag; 7];
+     if occupancy {
+         bindings.push(
+             vk::DescriptorSetLayoutBinding::default()
+@@ -2174,8 +2207,13 @@ pub(crate) fn with_arrays_layout<R>(
+     }
+     let mut binding_flags =
+         vk::DescriptorSetLayoutBindingFlagsCreateInfo::default().binding_flags(&flags);
++    let layout_flags = if update_after_bind {
++        vk::DescriptorSetLayoutCreateFlags::UPDATE_AFTER_BIND_POOL
++    } else {
++        vk::DescriptorSetLayoutCreateFlags::empty()
++    };
+     let info = vk::DescriptorSetLayoutCreateInfo::default()
+-        .flags(vk::DescriptorSetLayoutCreateFlags::UPDATE_AFTER_BIND_POOL)
++        .flags(layout_flags)
+         .bindings(&bindings)
+         .push_next(&mut binding_flags);
+     f(&info)
+@@ -2207,19 +2245,31 @@ pub(crate) unsafe fn supported(
+ /// Runs `f` with set 2's layout, the second-plane array's: binding 0, [`PLANE_ELEMENTS`] sampled images
+ /// at every stage, partially bound and updated after bind, also while work that uses the set is
+ /// pending, as set 1's arrays are.
+-pub(crate) fn with_planes_layout<R>(f: impl FnOnce(&vk::DescriptorSetLayoutCreateInfo) -> R) -> R {
++pub(crate) fn with_planes_layout<R>(
++    update_after_bind: bool,
++    f: impl FnOnce(&vk::DescriptorSetLayoutCreateInfo) -> R,
++) -> R {
+     let bindings = [vk::DescriptorSetLayoutBinding::default()
+         .binding(0)
+         .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+         .descriptor_count(PLANE_ELEMENTS)
+         .stage_flags(vk::ShaderStageFlags::ALL)];
+-    let flags = [vk::DescriptorBindingFlags::PARTIALLY_BOUND
+-        | vk::DescriptorBindingFlags::UPDATE_AFTER_BIND
+-        | vk::DescriptorBindingFlags::UPDATE_UNUSED_WHILE_PENDING];
++    let flags = [if update_after_bind {
++        vk::DescriptorBindingFlags::PARTIALLY_BOUND
++            | vk::DescriptorBindingFlags::UPDATE_AFTER_BIND
++            | vk::DescriptorBindingFlags::UPDATE_UNUSED_WHILE_PENDING
++    } else {
++        vk::DescriptorBindingFlags::PARTIALLY_BOUND
++    }];
+     let mut binding_flags =
+         vk::DescriptorSetLayoutBindingFlagsCreateInfo::default().binding_flags(&flags);
++    let layout_flags = if update_after_bind {
++        vk::DescriptorSetLayoutCreateFlags::UPDATE_AFTER_BIND_POOL
++    } else {
++        vk::DescriptorSetLayoutCreateFlags::empty()
++    };
+     let info = vk::DescriptorSetLayoutCreateInfo::default()
+-        .flags(vk::DescriptorSetLayoutCreateFlags::UPDATE_AFTER_BIND_POOL)
++        .flags(layout_flags)
+         .bindings(&bindings)
+         .push_next(&mut binding_flags);
+     f(&info)
+@@ -2261,13 +2311,19 @@ pub(crate) unsafe fn make_plane_set(
+     device: &ash::Device,
+     layout: vk::DescriptorSetLayout,
+     null_sampled: vk::ImageView,
++    update_after_bind: bool,
+ ) -> Result<(vk::DescriptorPool, vk::DescriptorSet), Error> {
+     let sizes = [vk::DescriptorPoolSize {
+         ty: vk::DescriptorType::SAMPLED_IMAGE,
+         descriptor_count: PLANE_ELEMENTS,
+     }];
++    let pool_flags = if update_after_bind {
++        vk::DescriptorPoolCreateFlags::UPDATE_AFTER_BIND
++    } else {
++        vk::DescriptorPoolCreateFlags::empty()
++    };
+     let info = vk::DescriptorPoolCreateInfo::default()
+-        .flags(vk::DescriptorPoolCreateFlags::UPDATE_AFTER_BIND)
++        .flags(pool_flags)
+         .max_sets(1)
+         .pool_sizes(&sizes);
+     // SAFETY: the device is live.
+diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+index 6f85e337e59ff7aad3759ab831b31657edf546eb..c5ebeda86ac8f090902a18fe575ea6e2cab1362a 100644
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -268,7 +268,7 @@ pub(crate) struct Core {
+     /// README, "Presenting"); the device tests
+     /// `every_device_is_made_with_one_queue_however_many_its_family_offers` and
+     /// `every_device_gets_one_queue_and_presents_and_submits_on_it` hold it.
+-    pub(crate) queue: Mutex<vk::Queue>,
++    pub(crate) queue: Arc<Mutex<vk::Queue>>,
+     pub(crate) memory_types: floor::MemoryTypes,
+     /// The flushes and invalidates of Shared memory where its type is not host-coherent: the
+     /// device's atom, and the command buffers in flight that may write Shared memory
+@@ -1300,6 +1300,8 @@ impl Device {
+             Some(cap) => fetch_elements.min(cap),
+             None => fetch_elements,
+         };
++        // SAFETY: the device was made with one queue of `family`.
++        let queue = Arc::new(Mutex::new(unsafe { device.get_device_queue(family, 0) }));
+         // SAFETY: the device was made from `raw` with `capabilities.features`, the family is its
+         // queue's family, its push limit holds the window, and its limits the second-plane array
+         // where `planes`.
+@@ -1309,6 +1311,7 @@ impl Device {
+                 &capabilities,
+                 &counters,
+                 (window, buffers, planes, inputs, fetch_elements),
++                (!capabilities.update_after_bind).then(|| Arc::clone(&queue)),
+             )
+         };
+         let (memory_types, done, arrays, (layout, planes_layout, inputs_layout)) = match made {
+@@ -1319,9 +1322,6 @@ impl Device {
+                 return Err(error);
+             }
+         };
+-
+-        // SAFETY: the device was made with one queue of `family`.
+-        let queue = Mutex::new(unsafe { device.get_device_queue(family, 0) });
+         let unified_memory = matches!(
+             properties.properties.device_type,
+             vk::PhysicalDeviceType::INTEGRATED_GPU | vk::PhysicalDeviceType::CPU
+@@ -1437,7 +1437,7 @@ impl Device {
+         let driver = vulkan12.driver_id;
+         let qualcomm = driver == vk::DriverId::QUALCOMM_PROPRIETARY;
+         let arm_proprietary = driver == vk::DriverId::ARM_PROPRIETARY;
+-        let rebinds_arrays = qualcomm;
++        let rebinds_arrays = qualcomm || !capabilities.update_after_bind;
+         let adreno_drain_compute_bda = qualcomm;
+         let driver_id = vulkan12.driver_id.as_raw();
+         // On aarch64 Android with a Mali driver, ARM's proprietary one or Mesa's PanVK, data
+@@ -2538,6 +2538,7 @@ unsafe fn description(
+             // A host of the small floor takes raster order groups unordered on a device
+             // without the fragment interlock ([`floor::small`]).
+             description.unordered_raster_order_groups = floor::small();
++            description.non_update_after_bind_arrays = !capabilities.update_after_bind;
+             description
+         })
+         .map_err(Error::translation)
+@@ -2608,6 +2609,7 @@ unsafe fn objects(
+     capabilities: &floor::Capabilities,
+     counters: &Counters,
+     (window, buffers, planes, inputs, fetch_elements): (u32, u32, bool, bool, u32),
++    drain_queue: Option<Arc<Mutex<vk::Queue>>>,
+ ) -> Result<(floor::MemoryTypes, Done, Arrays, Layouts), Error> {
+     // SAFETY: the caller's contract.
+     let memory_types =
+@@ -2615,10 +2617,16 @@ unsafe fn objects(
+     // SAFETY: the device is live.
+     let made = unsafe { Done::new(device) }.and_then(|mut done| {
+         // SAFETY: the device is live, with the floor's features.
+-        let args = (buffers, planes, inputs, fetch_elements);
++        let args = (
++            buffers,
++            planes,
++            inputs,
++            fetch_elements,
++            capabilities.update_after_bind,
++        );
+         let null_fallback = (capabilities.features.robustness2.null_descriptor != vk::TRUE)
+             .then_some((&capabilities.memory, capabilities.queue_family));
+-        let arrays = match unsafe { Arrays::new(device, counters, args, null_fallback) } {
++        let arrays = match unsafe { Arrays::new(device, counters, args, null_fallback, drain_queue) } {
+             Ok(arrays) => arrays,
+             Err(error) => {
+                 // SAFETY: the completion objects are unused.
+diff --git a/crates/metal2vulkan-runtime/src/floor.rs b/crates/metal2vulkan-runtime/src/floor.rs
+index ff82738533038a3b3bcb2c6dd9d768790635ba57..fad804711f43d6792aab6775699c9d4e425020b8 100644
+--- a/crates/metal2vulkan-runtime/src/floor.rs
++++ b/crates/metal2vulkan-runtime/src/floor.rs
+@@ -1075,6 +1075,19 @@ pub(crate) const SMALL_WORKGROUP: u32 = 512;
+ /// Vulkan name: enabled where the device reports it, as ever.
+ pub(crate) const SMALL_WITHOUT: &str = "shaderOutputLayer";
+ 
++/// The update-after-bind and update-unused-while-pending features of [`REQUIRED`] that the small
++/// floor ([`small`]) may do without when the device lacks them (for example Mesa PanVK on Bifrost
++/// GPUs such as Mali-G52): left off as a group, with non-update-after-bind limits checked instead,
++/// set 1/set 2 created without update-after-bind flags, host updates synchronized against the
++/// queue, and sets rebound after writes.
++pub(crate) const SMALL_WITHOUT_UAB: &[&str] = &[
++    "descriptorBindingUpdateUnusedWhilePending",
++    "descriptorBindingSampledImageUpdateAfterBind",
++    "descriptorBindingStorageImageUpdateAfterBind",
++    "descriptorBindingUniformTexelBufferUpdateAfterBind",
++    "descriptorBindingStorageTexelBufferUpdateAfterBind",
++];
++
+ /// The feature device creation enables where the device reports it, for a vertex or
+ /// post-tessellation vertex function's `[[clip_distance]]` and the render encoder's depth-range
+ /// folding twin; the translator refuses clip distances on a device without it and the encoder
+@@ -1733,6 +1746,10 @@ pub struct Capabilities {
+     /// kernel the runtime lowers reads each such argument through a uniform buffer of set 0, and
+     /// through its storage buffer elsewhere.
+     pub constant_views: bool,
++    /// Whether set 1's and set 2's descriptor arrays use `UPDATE_AFTER_BIND` and
++    /// `UPDATE_UNUSED_WHILE_PENDING`. True on every device under the normal floor; may be false
++    /// under the small floor ([`small`]) on devices that lack those Vulkan 1.2 features.
++    pub update_after_bind: bool,
+ }
+ 
+ impl Capabilities {
+@@ -1773,6 +1790,7 @@ impl std::fmt::Debug for Capabilities {
+             queue_family,
+             indirect_commands,
+             constant_views,
++            update_after_bind,
+             features: _,
+             memory: _,
+         } = self;
+@@ -1805,6 +1823,7 @@ impl std::fmt::Debug for Capabilities {
+             .field("queue_family", queue_family)
+             .field("indirect_commands", indirect_commands)
+             .field("constant_views", constant_views)
++            .field("update_after_bind", update_after_bind)
+             .finish_non_exhaustive()
+     }
+ }
+@@ -2160,18 +2179,48 @@ pub(crate) fn decide_under(device: &Queried, small: bool) -> Result<Capabilities
+         .extensions
+         .iter()
+         .any(|name| name.as_c_str() == ash::khr::portability_subset::NAME);
++    let update_after_bind = reported
++        .vulkan12
++        .descriptor_binding_update_unused_while_pending
++        == vk::TRUE
++        && reported
++            .vulkan12
++            .descriptor_binding_sampled_image_update_after_bind
++            == vk::TRUE
++        && reported
++            .vulkan12
++            .descriptor_binding_storage_image_update_after_bind
++            == vk::TRUE
++        && reported
++            .vulkan12
++            .descriptor_binding_uniform_texel_buffer_update_after_bind
++            == vk::TRUE
++        && reported
++            .vulkan12
++            .descriptor_binding_storage_texel_buffer_update_after_bind
++            == vk::TRUE;
++    let non_uab_small = small && !update_after_bind;
+     let portability: &[Feature] = if portability { PORTABILITY } else { &[] };
+     for feature in REQUIRED.iter().chain(portability) {
++        let name = vulkan_name(feature.member);
++        if non_uab_small && SMALL_WITHOUT_UAB.contains(&name.as_str()) {
++            continue;
++        }
+         if *(feature.field)(&mut reported) == vk::TRUE {
+             *(feature.field)(&mut features) = vk::TRUE;
+-        } else if !(small && vulkan_name(feature.member) == SMALL_WITHOUT) {
++        } else if !(small && name == SMALL_WITHOUT) {
+             missing.push(Missing::Feature {
+                 structure: feature.structure,
+-                member: vulkan_name(feature.member),
++                member: name,
+             });
+         }
+     }
+-    for (name, value, needed) in limits(device) {
++    let checked_limits: Vec<(&'static str, u32, u32)> = if non_uab_small {
++        non_uab_limits(device).into_iter().collect()
++    } else {
++        limits(device).into_iter().collect()
++    };
++    for (name, value, needed) in checked_limits {
+         let needed = if small && name.starts_with("maxComputeWorkGroup") {
+             needed.min(SMALL_WORKGROUP)
+         } else {
+@@ -2396,6 +2445,7 @@ pub(crate) fn decide_under(device: &Queried, small: bool) -> Result<Capabilities
+         memory: device.memory,
+         indirect_commands,
+         constant_views: kernel_buffers_fit(device, 2 * KERNEL_BUFFER_BINDINGS),
++        update_after_bind,
+     })
+ }
+ 
+@@ -2705,6 +2755,96 @@ pub(crate) fn limits(device: &Queried) -> [(&'static str, u32, u32); 17] {
+     ]
+ }
+ 
++/// The limits checked under the small floor when update-after-bind descriptor features are absent:
++/// the standard (non-update-after-bind) descriptor limits stand in for the update-after-bind ones.
++pub(crate) fn non_uab_limits(device: &Queried) -> [(&'static str, u32, u32); 16] {
++    let limits = &device.limits;
++    let occupancy = occupancy_descriptors(device);
++    let storage = 2 * TEXTURES + LEVEL_ELEMENTS;
++    [
++        (
++            "maxPerStageDescriptorSampledImages",
++            limits.max_per_stage_descriptor_sampled_images,
++            SAMPLED_IMAGES,
++        ),
++        (
++            "maxDescriptorSetSampledImages",
++            limits.max_descriptor_set_sampled_images,
++            SAMPLED_IMAGES,
++        ),
++        (
++            "maxPerStageDescriptorStorageImages",
++            limits.max_per_stage_descriptor_storage_images,
++            storage,
++        ),
++        (
++            "maxDescriptorSetStorageImages",
++            limits.max_descriptor_set_storage_images,
++            storage,
++        ),
++        (
++            "maxPerStageDescriptorSamplers",
++            limits.max_per_stage_descriptor_samplers,
++            SAMPLER_DESCRIPTORS,
++        ),
++        (
++            "maxDescriptorSetSamplers",
++            limits.max_descriptor_set_samplers,
++            SAMPLER_DESCRIPTORS,
++        ),
++        (
++            "maxSamplerAllocationCount",
++            limits.max_sampler_allocation_count,
++            SAMPLERS,
++        ),
++        (
++            "maxPerStageResources",
++            limits.max_per_stage_resources,
++            SAMPLED_IMAGES + storage + occupancy + limits.max_color_attachments,
++        ),
++        (
++            "maxComputeWorkGroupInvocations",
++            limits.max_compute_work_group_invocations,
++            WORKGROUP_INVOCATIONS,
++        ),
++        (
++            "maxComputeWorkGroupSize[0]",
++            limits.max_compute_work_group_size[0],
++            WORKGROUP_SIZE[0],
++        ),
++        (
++            "maxComputeWorkGroupSize[1]",
++            limits.max_compute_work_group_size[1],
++            WORKGROUP_SIZE[1],
++        ),
++        (
++            "maxComputeWorkGroupSize[2]",
++            limits.max_compute_work_group_size[2],
++            WORKGROUP_SIZE[2],
++        ),
++        (
++            "timestampComputeAndGraphics",
++            limits.timestamp_compute_and_graphics,
++            vk::TRUE,
++        ),
++        (
++            "standardSampleLocations",
++            limits.standard_sample_locations,
++            vk::TRUE,
++        ),
++        (
++            "maxColorAttachments",
++            limits.max_color_attachments,
++            crate::pass::MAX_COLOR_ATTACHMENTS as u32,
++        ),
++        (
++            "maxFragmentOutputAttachments",
++            limits.max_fragment_output_attachments,
++            crate::pass::MAX_COLOR_ATTACHMENTS as u32,
++        ),
++    ]
++}
++
+ /// A member's Vulkan name from ash's spelling: `buffer_device_address` is `bufferDeviceAddress`.
+ pub(crate) fn vulkan_name(member: &str) -> String {
+     let mut name = String::with_capacity(member.len());
+diff --git a/crates/metal2vulkan-runtime/src/tests/arrays.rs b/crates/metal2vulkan-runtime/src/tests/arrays.rs
+index c22c75885d30391e113ebc6d6a87e5290fa3de83..57e4c9f811a7863df1201a5434ee55ec8234a6d8 100644
+--- a/crates/metal2vulkan-runtime/src/tests/arrays.rs
++++ b/crates/metal2vulkan-runtime/src/tests/arrays.rs
+@@ -477,14 +477,14 @@ mod on_device {
+                 .profile()
+                 .descriptors()
+                 .null_descriptor;
+-            with_arrays_layout(counts, occupancy, |info| {
++            with_arrays_layout(counts, occupancy, true, |info| {
+                 // SAFETY: the device is live, with the floor's features.
+                 unsafe { supported(raw, info, 1) }
+             })
+             .unwrap_or_else(|error| panic!("{name}: {error}"));
+             println!("floor: {name}: set layouts 0 and 1 supported");
+             if device.core().translator.profile().second_planes() {
+-                with_planes_layout(|info| {
++                with_planes_layout(true, |info| {
+                     // SAFETY: the device is live, with the floor's features.
+                     unsafe { supported(raw, info, 2) }
+                 })
+@@ -534,7 +534,7 @@ mod on_device {
+             let planes = core.translator.profile().second_planes();
+             let inputs = core.inputs_layout.is_some();
+             assert_eq!(inputs, core.use_inputs(1) || core.use_inputs(4), "{name}");
+-            let made = (buffers, planes, inputs, core.arrays.fetch_elements);
++            let made = (buffers, planes, inputs, core.arrays.fetch_elements, true);
+             let memory = unsafe {
+                 core.instance
+                     .vk()
+@@ -542,7 +542,7 @@ mod on_device {
+             };
+             let fallback = (!core.translator.profile().descriptors().null_descriptor)
+                 .then_some((&memory, core.family));
+-            let second = unsafe { Arrays::new(&core.device, &counters, made, fallback) }
++            let second = unsafe { Arrays::new(&core.device, &counters, made, fallback, None) }
+                 .unwrap_or_else(|error| panic!("{name}: a second set 1: {error}"));
+             let micros = start.elapsed().as_micros();
+             assert_eq!(counters.gauges().device_samplers, 4, "{name}");
+@@ -650,7 +650,7 @@ mod on_device {
+                 let before = memory_in_use(&instance, physical.raw());
+                 // SAFETY: the layout and default view belong to the live device.
+                 let (pool, _) =
+-                    unsafe { make_plane_set(&core.device, layout, core.arrays.null_sampled()) }
++                    unsafe { make_plane_set(&core.device, layout, core.arrays.null_sampled(), true) }
+                         .unwrap_or_else(|error| panic!("{name}: set 2: {error}"));
+                 let after = memory_in_use(&instance, physical.raw());
+                 // SAFETY: nothing used the set; destroying the pool frees it.
+diff --git a/crates/metal2vulkan-runtime/src/tests/floor.rs b/crates/metal2vulkan-runtime/src/tests/floor.rs
+index 5066d6497c784dfef9f28c8140fc368e518c2baf..90e4d7e78a37599b52bc9c6a1ed3c971bf1d59bf 100644
+--- a/crates/metal2vulkan-runtime/src/tests/floor.rs
++++ b/crates/metal2vulkan-runtime/src/tests/floor.rs
+@@ -594,6 +594,68 @@ fn the_small_floor_enables_the_layer_output_where_reported_and_is_the_floor_othe
+     assert!(crate::floor::decide_under(&device, true).is_err());
+ }
+ 
++fn under_the_floor_as_panvk_g52() -> Queried {
++    let mut device = under_the_floor_as_a_g78();
++    device.features.vulkan12.descriptor_binding_update_unused_while_pending = vk::FALSE;
++    device.features.vulkan12.descriptor_binding_sampled_image_update_after_bind = vk::FALSE;
++    device.features.vulkan12.descriptor_binding_storage_image_update_after_bind = vk::FALSE;
++    device
++        .features
++        .vulkan12
++        .descriptor_binding_uniform_texel_buffer_update_after_bind = vk::FALSE;
++    device
++        .features
++        .vulkan12
++        .descriptor_binding_storage_texel_buffer_update_after_bind = vk::FALSE;
++    device.vulkan12.max_per_stage_descriptor_update_after_bind_sampled_images = 0;
++    device.vulkan12.max_descriptor_set_update_after_bind_sampled_images = 0;
++    device.vulkan12.max_per_stage_descriptor_update_after_bind_storage_images = 0;
++    device.vulkan12.max_descriptor_set_update_after_bind_storage_images = 0;
++    device.vulkan12.max_per_stage_descriptor_update_after_bind_samplers = 0;
++    device.vulkan12.max_descriptor_set_update_after_bind_samplers = 0;
++    device.vulkan12.max_per_stage_update_after_bind_resources = 0;
++    device.vulkan12.max_update_after_bind_descriptors_in_all_pools = 0;
++    device.limits.max_per_stage_descriptor_sampled_images = 3 * 65_536;
++    device.limits.max_descriptor_set_sampled_images = 3 * 65_536;
++    device.limits.max_per_stage_descriptor_storage_images = 3 * 65_536;
++    device.limits.max_descriptor_set_storage_images = 3 * 65_536;
++    device.limits.max_per_stage_descriptor_samplers = 3 * 8000;
++    device.limits.max_descriptor_set_samplers = 3 * 8000;
++    device.limits.max_per_stage_resources = 6 * 65_536 + 9;
++    device
++}
++
++#[test]
++fn the_small_floor_takes_a_device_without_update_after_bind_when_non_uab_limits_fit() {
++    let device = under_the_floor_as_panvk_g52();
++    assert!(crate::floor::decide_under(&device, false).is_err());
++    let capabilities =
++        crate::floor::decide_under(&device, true).unwrap_or_else(|below| panic!("{below}"));
++    assert!(!capabilities.update_after_bind);
++    assert_eq!(
++        capabilities
++            .features
++            .vulkan12
++            .descriptor_binding_update_unused_while_pending,
++        vk::FALSE
++    );
++    assert_eq!(
++        capabilities
++            .features
++            .vulkan12
++            .descriptor_binding_sampled_image_update_after_bind,
++        vk::FALSE
++    );
++    // Standard descriptor limits are still enforced on the non-UAB small floor.
++    let mut short = under_the_floor_as_panvk_g52();
++    short.limits.max_per_stage_descriptor_sampled_images = 3 * 65_536 - 1;
++    let below = crate::floor::decide_under(&short, true).expect_err("short sampled limit");
++    assert!(
++        below.to_string().contains("maxPerStageDescriptorSampledImages"),
++        "{below}"
++    );
++}
++
+ #[test]
+ fn each_missing_feature_is_named() {
+     const V11: &str = "VkPhysicalDeviceVulkan11Features";
+diff --git a/crates/metal2vulkan-validation/src/candidate/platform/profiles.rs b/crates/metal2vulkan-validation/src/candidate/platform/profiles.rs
+index 6c57c1dcdfcdf232b7f6856204154cb8be9c0150..951d219613ff677a60fc084b2ff15928534a7894 100644
+--- a/crates/metal2vulkan-validation/src/candidate/platform/profiles.rs
++++ b/crates/metal2vulkan-validation/src/candidate/platform/profiles.rs
+@@ -952,6 +952,7 @@ fn bound(path: &[String]) -> Option<Bound> {
+         // A consumer may accept unordered groups without pixel interlock. This changes
+         // translation, so differences must still report it. Neither choice needs a device bit.
+         ["unordered_raster_order_groups"] => Bound::Execution,
++        ["non_update_after_bind_arrays"] => Bound::Execution,
+         ["subgroup", "size"] => Bound::Execution,
+         ["subgroup", "min_size"] => Bound::OptionalMinimum,
+         ["subgroup", "max_size" | "max_compute_workgroup_subgroups"] => Bound::AtMost,
+diff --git a/crates/metal2vulkan/src/device/derive.rs b/crates/metal2vulkan/src/device/derive.rs
+index c5ae62985c008cf5157391cf278099b646fed7ae..2deb4bf9c22b6be9fd3f9611511bf66172bfe7b6 100644
+--- a/crates/metal2vulkan/src/device/derive.rs
++++ b/crates/metal2vulkan/src/device/derive.rs
+@@ -166,6 +166,11 @@ fn derive_fields(desc: &DeviceDescription) -> ProfileFields {
+         sampler_mirror_clamp_to_edge: has(VkFeature::SamplerMirrorClampToEdge),
+         compute_derivative_linear: has(VkFeature::ComputeDerivativeGroupLinear),
+     };
++    let all_uab = has(VkFeature::DescriptorBindingSampledImageUpdateAfterBind)
++        && has(VkFeature::DescriptorBindingStorageImageUpdateAfterBind)
++        && has(VkFeature::DescriptorBindingUniformTexelBufferUpdateAfterBind)
++        && has(VkFeature::DescriptorBindingStorageTexelBufferUpdateAfterBind)
++        && has(VkFeature::DescriptorBindingUpdateUnusedWhilePending);
+     let descriptors = DescriptorCaps {
+         buffer_device_address: has(VkFeature::BufferDeviceAddress),
+         scalar_block_layout: has(VkFeature::ScalarBlockLayout),
+@@ -194,6 +199,7 @@ fn derive_fields(desc: &DeviceDescription) -> ProfileFields {
+             VkFeature::ShaderStorageTexelBufferArrayNonUniformIndexing,
+         ),
+         null_descriptor: has(VkFeature::NullDescriptor),
++        non_update_after_bind_arrays: desc.non_update_after_bind_arrays && !all_uab,
+     };
+     let fragment = FragmentCaps {
+         demote_to_helper: has(VkFeature::ShaderDemoteToHelperInvocation),
+diff --git a/crates/metal2vulkan/src/device/description.rs b/crates/metal2vulkan/src/device/description.rs
+index ed9a4bf75452e6f8042004f0f90a526d8e90468a..b30e809a6b4de5cdaad4f66a3fe1f467165aff16 100644
+--- a/crates/metal2vulkan/src/device/description.rs
++++ b/crates/metal2vulkan/src/device/description.rs
+@@ -71,6 +71,14 @@ pub struct DeviceDescription {
+     /// the two choices differ.
+     #[cfg_attr(feature = "serde", serde(default))]
+     pub unordered_raster_order_groups: bool,
++    /// The consumer runs set 1's and set 2's descriptor arrays without `UPDATE_AFTER_BIND` or
++    /// `UPDATE_UNUSED_WHILE_PENDING` where the device lacks those features, synchronizing host
++    /// updates and rebinding descriptor sets on its own. False (the default): heap textures and
++    /// samplers require the update-after-bind features as usual. A choice of the consumer, read
++    /// into the profile ([`DescriptorCaps::non_update_after_bind_arrays`](crate::device::DescriptorCaps)),
++    /// so artifacts of the two choices differ.
++    #[cfg_attr(feature = "serde", serde(default))]
++    pub non_update_after_bind_arrays: bool,
+ }
+ 
+ /// A device's allocation sizes, [`DeviceDescription::allocation`]: device facts that size
+@@ -118,6 +126,7 @@ impl DeviceDescription {
+             rgba4_opaque_black_swizzled: false,
+             khr_format_feature_flags2: false,
+             unordered_raster_order_groups: false,
++            non_update_after_bind_arrays: false,
+             allocation: AllocationLimits::default(),
+         }
+     }
+diff --git a/crates/metal2vulkan/src/device/metal.rs b/crates/metal2vulkan/src/device/metal.rs
+index bccfedac4bd7ea47da1ab306346c19bdea16b200..fc852cd9d5ceba0a06aa46a8220e7804f8df6b11 100644
+--- a/crates/metal2vulkan/src/device/metal.rs
++++ b/crates/metal2vulkan/src/device/metal.rs
+@@ -188,8 +188,8 @@ impl MetalDeviceProperties {
+         let d = &f.descriptors;
+         let argument_buffers_tier = if d.runtime_descriptor_array
+             && d.partially_bound
+-            && d.update_after_bind_sampled_image
+-            && d.update_after_bind_storage_image
++            && ((d.update_after_bind_sampled_image && d.update_after_bind_storage_image)
++                || d.non_update_after_bind_arrays)
+         {
+             ArgumentBuffersTier::Tier2
+         } else {
+diff --git a/crates/metal2vulkan/src/device/profile.rs b/crates/metal2vulkan/src/device/profile.rs
+index e6ba659fb86d43b33b5f6c2da794292e996b5810..582fd47954e2ec8a336807f90c5f54289fdb919a 100644
+--- a/crates/metal2vulkan/src/device/profile.rs
++++ b/crates/metal2vulkan/src/device/profile.rs
+@@ -183,30 +183,53 @@ impl DeviceProfile {
+         let l = &self.fields.limits;
+         let arrays = SAMPLED + STORAGE + u32::from(!self.fields.descriptors.null_descriptor);
+         let resources = arrays.saturating_add(l.max_color_attachments);
+-        [
+-            (
+-                VkLimit::MaxPerStageDescriptorUpdateAfterBindSampledImages,
+-                SAMPLED,
+-                l.max_per_stage_descriptor_update_after_bind_sampled_images,
+-            ),
+-            (
+-                VkLimit::MaxDescriptorSetUpdateAfterBindSampledImages,
+-                SAMPLED,
+-                l.max_descriptor_set_update_after_bind_sampled_images,
+-            ),
+-            (
+-                VkLimit::MaxPerStageUpdateAfterBindResources,
+-                resources,
+-                l.max_per_stage_update_after_bind_resources,
+-            ),
+-            (
+-                VkLimit::MaxUpdateAfterBindDescriptorsInAllPools,
+-                arrays + SAMPLERS,
+-                l.max_update_after_bind_descriptors_in_all_pools,
+-            ),
+-        ]
+-        .into_iter()
+-        .find(|&(_, required, available)| available < required)
++        let missed = if self.fields.descriptors.non_update_after_bind_arrays {
++            [
++                (
++                    VkLimit::MaxPerStageDescriptorSampledImages,
++                    SAMPLED,
++                    l.max_per_stage_descriptor_sampled_images,
++                ),
++                (
++                    VkLimit::MaxDescriptorSetSampledImages,
++                    SAMPLED,
++                    l.max_descriptor_set_sampled_images,
++                ),
++                (
++                    VkLimit::MaxPerStageResources,
++                    resources,
++                    l.max_per_stage_resources,
++                ),
++            ]
++            .into_iter()
++            .find(|&(_, required, available)| available < required)
++        } else {
++            [
++                (
++                    VkLimit::MaxPerStageDescriptorUpdateAfterBindSampledImages,
++                    SAMPLED,
++                    l.max_per_stage_descriptor_update_after_bind_sampled_images,
++                ),
++                (
++                    VkLimit::MaxDescriptorSetUpdateAfterBindSampledImages,
++                    SAMPLED,
++                    l.max_descriptor_set_update_after_bind_sampled_images,
++                ),
++                (
++                    VkLimit::MaxPerStageUpdateAfterBindResources,
++                    resources,
++                    l.max_per_stage_update_after_bind_resources,
++                ),
++                (
++                    VkLimit::MaxUpdateAfterBindDescriptorsInAllPools,
++                    arrays + SAMPLERS,
++                    l.max_update_after_bind_descriptors_in_all_pools,
++                ),
++            ]
++            .into_iter()
++            .find(|&(_, required, available)| available < required)
++        };
++        missed
+         .map(|(limit, required, available)| Capability::Limit {
+             limit,
+             required: u64::from(required),
+@@ -637,6 +660,10 @@ pub struct DescriptorCaps {
+     pub non_uniform_uniform_texel_buffer: bool,
+     pub non_uniform_storage_texel_buffer: bool,
+     pub null_descriptor: bool,
++    /// Not a Vulkan feature: the description's
++    /// [`non_update_after_bind_arrays`](crate::device::DeviceDescription), on a device without
++    /// the update-after-bind descriptor features.
++    pub non_update_after_bind_arrays: bool,
+ }
+ 
+ /// Fragment-stage and fixed-function capabilities ([`DeviceProfile::fragment`]). Each field is the
+diff --git a/crates/metal2vulkan/src/lower/sampler/mod.rs b/crates/metal2vulkan/src/lower/sampler/mod.rs
+index afe62d05dfe6dcd6e78a77621c399b902ca9eb58..9fd87bf43655f509139bd30df1929a1cc3e7122f 100644
+--- a/crates/metal2vulkan/src/lower/sampler/mod.rs
++++ b/crates/metal2vulkan/src/lower/sampler/mod.rs
+@@ -1219,15 +1219,22 @@ fn slot_sampling(
+ /// (the layout's binding flags): `descriptorBindingPartiallyBound` and
+ /// `descriptorBindingSampledImageUpdateAfterBind`. `compile` adds them to the artifact's
+ /// requirements.
+-pub fn heap_layout_features(plan: &Plan) -> Vec<VkFeature> {
++pub fn heap_layout_features(
++    plan: &Plan,
++    profile: &crate::device::DeviceProfile,
++) -> Vec<VkFeature> {
+     let samplers = &plan.families.sampler;
+     if samplers.heap_sampler_decls.is_empty() && samplers.slot_sampler_identity.is_empty() {
+         return Vec::new();
+     }
+-    vec![
+-        VkFeature::DescriptorBindingPartiallyBound,
+-        VkFeature::DescriptorBindingSampledImageUpdateAfterBind,
+-    ]
++    if profile.fields().descriptors.non_update_after_bind_arrays {
++        vec![VkFeature::DescriptorBindingPartiallyBound]
++    } else {
++        vec![
++            VkFeature::DescriptorBindingPartiallyBound,
++            VkFeature::DescriptorBindingSampledImageUpdateAfterBind,
++        ]
++    }
+ }
+ 
+ /// Declare the set-1 sampler arrays the samplings read, and the runtime samplers' specialization
+diff --git a/crates/metal2vulkan/src/lower/texture/slot.rs b/crates/metal2vulkan/src/lower/texture/slot.rs
+index 0d2ca7b0ba520568ff588c6ac455ff2f60b834d1..f0917b2bedcf41a3492d002d63229bbd089089f2 100644
+--- a/crates/metal2vulkan/src/lower/texture/slot.rs
++++ b/crates/metal2vulkan/src/lower/texture/slot.rs
+@@ -431,6 +431,7 @@ fn declare_heap_as(
+         d.partially_bound,
+         VkFeature::DescriptorBindingPartiallyBound,
+     );
++    let non_uab = d.non_update_after_bind_arrays;
+     if storage {
+         if buffer {
+             need(
+@@ -438,7 +439,7 @@ fn declare_heap_as(
+                 VkFeature::ShaderStorageTexelBufferArrayNonUniformIndexing,
+             );
+             need(
+-                d.update_after_bind_storage_texel_buffer,
++                d.update_after_bind_storage_texel_buffer || non_uab,
+                 VkFeature::DescriptorBindingStorageTexelBufferUpdateAfterBind,
+             );
+         } else {
+@@ -447,7 +448,7 @@ fn declare_heap_as(
+                 VkFeature::ShaderStorageImageArrayNonUniformIndexing,
+             );
+             need(
+-                d.update_after_bind_storage_image,
++                d.update_after_bind_storage_image || non_uab,
+                 VkFeature::DescriptorBindingStorageImageUpdateAfterBind,
+             );
+         }
+@@ -474,7 +475,7 @@ fn declare_heap_as(
+             VkFeature::ShaderUniformTexelBufferArrayNonUniformIndexing,
+         );
+         need(
+-            d.update_after_bind_uniform_texel_buffer,
++            d.update_after_bind_uniform_texel_buffer || non_uab,
+             VkFeature::DescriptorBindingUniformTexelBufferUpdateAfterBind,
+         );
+     } else {
+@@ -483,7 +484,7 @@ fn declare_heap_as(
+             VkFeature::ShaderSampledImageArrayNonUniformIndexing,
+         );
+         need(
+-            d.update_after_bind_sampled_image,
++            d.update_after_bind_sampled_image || non_uab,
+             VkFeature::DescriptorBindingSampledImageUpdateAfterBind,
+         );
+     }
+@@ -583,21 +584,27 @@ fn declare_heap_as(
+ /// The set-1 heap features a function's heap classes need besides the module's own (the layout's
+ /// binding flags): `descriptorBindingPartiallyBound` and the classes' update-after-bind features.
+ /// `compile` adds them to the artifact's requirements.
+-pub fn heap_layout_features(plan: &crate::lower::select::Plan) -> Vec<VkFeature> {
++pub fn heap_layout_features(
++    plan: &crate::lower::select::Plan,
++    profile: &crate::device::DeviceProfile,
++) -> Vec<VkFeature> {
++    let non_uab = profile.fields().descriptors.non_update_after_bind_arrays;
+     let mut out = Vec::new();
+     for h in plan.families.texture.heap.values() {
+         let Some(class) = h.class else { continue };
+         out.push(VkFeature::DescriptorBindingPartiallyBound);
+-        out.push(match (class.access, class.dim == SymDim::Buffer) {
+-            (ImageAccess::Storage, false) => {
+-                VkFeature::DescriptorBindingStorageImageUpdateAfterBind
+-            }
+-            (ImageAccess::Storage, true) => {
+-                VkFeature::DescriptorBindingStorageTexelBufferUpdateAfterBind
+-            }
+-            (_, false) => VkFeature::DescriptorBindingSampledImageUpdateAfterBind,
+-            (_, true) => VkFeature::DescriptorBindingUniformTexelBufferUpdateAfterBind,
+-        });
++        if !non_uab {
++            out.push(match (class.access, class.dim == SymDim::Buffer) {
++                (ImageAccess::Storage, false) => {
++                    VkFeature::DescriptorBindingStorageImageUpdateAfterBind
++                }
++                (ImageAccess::Storage, true) => {
++                    VkFeature::DescriptorBindingStorageTexelBufferUpdateAfterBind
++                }
++                (_, false) => VkFeature::DescriptorBindingSampledImageUpdateAfterBind,
++                (_, true) => VkFeature::DescriptorBindingUniformTexelBufferUpdateAfterBind,
++            });
++        }
+     }
+     out.sort();
+     out.dedup();
+diff --git a/crates/metal2vulkan/src/pipeline/compile.rs b/crates/metal2vulkan/src/pipeline/compile.rs
+index d1655847046e6beeacda4bb68fa9c4a4d80216f0..9aff06826b4c01fcb5e993f469b31d8a4a030daa 100644
+--- a/crates/metal2vulkan/src/pipeline/compile.rs
++++ b/crates/metal2vulkan/src/pipeline/compile.rs
+@@ -3493,10 +3493,10 @@ fn lower_bounded<K>(
+     // The set-1 heap's binding flags need their features beside the module's.
+     requirements
+         .features
+-        .extend(crate::lower::texture::heap_layout_features(&plan));
++        .extend(crate::lower::texture::heap_layout_features(&plan, p));
+     requirements
+         .features
+-        .extend(crate::lower::sampler::heap_layout_features(&plan));
++        .extend(crate::lower::sampler::heap_layout_features(&plan, p));
+     // Set 1's arrays are written while command buffers reading other elements are pending
+     // where the profile has the feature (`link::heap_unused_while_pending`).
+     let heap = interface
+diff --git a/crates/metal2vulkan/src/pipeline/link.rs b/crates/metal2vulkan/src/pipeline/link.rs
+index 9651b72f8ec3e9cc466fbd6ea4238d16ee15ee72..47384c3c1880cb9783c49f621308a881b4bcb75a 100644
+--- a/crates/metal2vulkan/src/pipeline/link.rs
++++ b/crates/metal2vulkan/src/pipeline/link.rs
+@@ -1037,9 +1037,14 @@ fn identity_set(
+             table.bindings.insert(*slot, (1, binding));
+         }
+     }
+-    let flags = vk::DescriptorBindingFlags::PARTIALLY_BOUND
+-        | vk::DescriptorBindingFlags::UPDATE_AFTER_BIND
+-        | vk::DescriptorBindingFlags::UPDATE_UNUSED_WHILE_PENDING;
++    let non_uab = p.fields().descriptors.non_update_after_bind_arrays;
++    let flags = if non_uab {
++        vk::DescriptorBindingFlags::PARTIALLY_BOUND
++    } else {
++        vk::DescriptorBindingFlags::PARTIALLY_BOUND
++            | vk::DescriptorBindingFlags::UPDATE_AFTER_BIND
++            | vk::DescriptorBindingFlags::UPDATE_UNUSED_WHILE_PENDING
++    };
+     let array = |binding, ty, count| DescriptorBinding {
+         binding,
+         ty,
+@@ -1080,7 +1085,11 @@ fn identity_set(
+     Ok(DescriptorSetLayout {
+         set: 1,
+         bindings,
+-        flags: vk::DescriptorSetLayoutCreateFlags::UPDATE_AFTER_BIND_POOL,
++        flags: if non_uab {
++            vk::DescriptorSetLayoutCreateFlags::empty()
++        } else {
++            vk::DescriptorSetLayoutCreateFlags::UPDATE_AFTER_BIND_POOL
++        },
+     })
+ }
+ 
+@@ -1116,6 +1125,7 @@ fn second_plane_set(
+     if let Some(missed) = p.second_plane_limit() {
+         return Err(Unsupported::needs(Feature::DescriptorCount, missed).into());
+     }
++    let non_uab = p.fields().descriptors.non_update_after_bind_arrays;
+     Ok(Some(DescriptorSetLayout {
+         set: SECOND_PLANE_SET,
+         bindings: vec![DescriptorBinding {
+@@ -1124,12 +1134,20 @@ fn second_plane_set(
+             count: IDENTITY_TEXTURES,
+             stages: vk::ShaderStageFlags::ALL,
+             source: BindingSource::IdentityArray,
+-            flags: vk::DescriptorBindingFlags::PARTIALLY_BOUND
+-                | vk::DescriptorBindingFlags::UPDATE_AFTER_BIND
+-                | vk::DescriptorBindingFlags::UPDATE_UNUSED_WHILE_PENDING,
++            flags: if non_uab {
++                vk::DescriptorBindingFlags::PARTIALLY_BOUND
++            } else {
++                vk::DescriptorBindingFlags::PARTIALLY_BOUND
++                    | vk::DescriptorBindingFlags::UPDATE_AFTER_BIND
++                    | vk::DescriptorBindingFlags::UPDATE_UNUSED_WHILE_PENDING
++            },
+             variables: 0,
+         }],
+-        flags: vk::DescriptorSetLayoutCreateFlags::UPDATE_AFTER_BIND_POOL,
++        flags: if non_uab {
++            vk::DescriptorSetLayoutCreateFlags::empty()
++        } else {
++            vk::DescriptorSetLayoutCreateFlags::UPDATE_AFTER_BIND_POOL
++        },
+     }))
+ }
+ 
+diff --git a/crates/metal2vulkan/tests/api_signatures.tsv b/crates/metal2vulkan/tests/api_signatures.tsv
+index 18e3947eea7face80390ec8efa618b8cddfafae7..f5cf7dbed4d2c4efe5bc0204bb590c4427ff587a 100644
+--- a/crates/metal2vulkan/tests/api_signatures.tsv
++++ b/crates/metal2vulkan/tests/api_signatures.tsv
+@@ -2359,6 +2359,7 @@ field	metal2vulkan::device::DescriptorCaps.non_uniform_sampled_image	pub non_uni
+ field	metal2vulkan::device::DescriptorCaps.non_uniform_storage_image	pub non_uniform_storage_image: bool
+ field	metal2vulkan::device::DescriptorCaps.non_uniform_storage_texel_buffer	pub non_uniform_storage_texel_buffer: bool
+ field	metal2vulkan::device::DescriptorCaps.non_uniform_uniform_texel_buffer	pub non_uniform_uniform_texel_buffer: bool
++field	metal2vulkan::device::DescriptorCaps.non_update_after_bind_arrays	pub non_update_after_bind_arrays: bool
+ field	metal2vulkan::device::DescriptorCaps.null_descriptor	pub null_descriptor: bool
+ field	metal2vulkan::device::DescriptorCaps.partially_bound	pub partially_bound: bool
+ field	metal2vulkan::device::DescriptorCaps.runtime_descriptor_array	pub runtime_descriptor_array: bool
+@@ -2383,6 +2384,7 @@ field	metal2vulkan::device::DeviceDescription.float_controls	pub float_controls:
+ field	metal2vulkan::device::DeviceDescription.formats	pub formats: FormatSupport
+ field	metal2vulkan::device::DeviceDescription.khr_format_feature_flags2	pub khr_format_feature_flags2: bool
+ field	metal2vulkan::device::DeviceDescription.limits	pub limits: Limits
++field	metal2vulkan::device::DeviceDescription.non_update_after_bind_arrays	pub non_update_after_bind_arrays: bool
+ field	metal2vulkan::device::DeviceDescription.rgba4_opaque_black_swizzled	pub rgba4_opaque_black_swizzled: bool
+ field	metal2vulkan::device::DeviceDescription.subgroup	pub subgroup: SubgroupProperties
+ field	metal2vulkan::device::DeviceDescription.unordered_raster_order_groups	pub unordered_raster_order_groups: bool

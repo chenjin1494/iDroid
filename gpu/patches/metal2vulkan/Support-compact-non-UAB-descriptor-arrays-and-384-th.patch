@@ -1,22 +1,25 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From 9f9b2837836b250d9d2553240872b0ed5c912dd1 Mon Sep 17 00:00:00 2001
 From: chenjin1494 <chenjin1494@users.noreply.github.com>
-Date: Thu, 24 Dec 2026 23:20:23 +0800
+Date: Fri, 25 Dec 2026 18:27:07 +0800
 Subject: [PATCH] Support compact non-UAB descriptor arrays and 384-thread
  workgroups under M2V_SMALL_FLOOR
 
 Signed-off-by: chenjin1494 <chenjin1494@users.noreply.github.com>
 ---
- crates/metal2vulkan-runtime/src/arrays.rs     | 153 +++++++++-----
- crates/metal2vulkan-runtime/src/device.rs     |   1 +
+ crates/metal2vulkan-runtime/src/arrays.rs     | 186 ++++++++++++-----
+ crates/metal2vulkan-runtime/src/device.rs     |   2 +
  crates/metal2vulkan-runtime/src/floor.rs      | 191 +++++++++++++++++-
+ crates/metal2vulkan-runtime/src/memory.rs     |  38 +++-
+ crates/metal2vulkan-runtime/src/places.rs     |  21 +-
  .../src/render_encoder.rs                     |   2 +-
+ crates/metal2vulkan-runtime/src/submit.rs     |   6 +-
  .../metal2vulkan-runtime/src/tests/arrays.rs  |   9 +-
  .../metal2vulkan-runtime/src/tests/floor.rs   |  43 +++-
  crates/metal2vulkan-runtime/src/texture.rs    |   6 +-
- 7 files changed, 337 insertions(+), 68 deletions(-)
+ 10 files changed, 420 insertions(+), 84 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/arrays.rs b/crates/metal2vulkan-runtime/src/arrays.rs
-index f0762d8d360f78364fa8b86ebddc059823a63bf9..ee30844bbf905c2b6b44269c75e58c9a75b390e2 100644
+index f0762d8..3b74bca 100644
 --- a/crates/metal2vulkan-runtime/src/arrays.rs
 +++ b/crates/metal2vulkan-runtime/src/arrays.rs
 @@ -77,8 +77,8 @@ use crate::counters::{Counters, Gauge, Metric, Part};
@@ -131,7 +134,7 @@ index f0762d8d360f78364fa8b86ebddc059823a63bf9..ee30844bbf905c2b6b44269c75e58c9a
          let inside = count > 0
              && first >= range.start
              && first.checked_add(count).is_some_and(|end| end <= range.end);
-@@ -825,6 +844,8 @@ pub(crate) struct Arrays {
+@@ -825,12 +844,18 @@ pub(crate) struct Arrays {
      /// Fallback zeroed views where `VK_EXT_robustness2::nullDescriptor` is absent.
      fallback: Option<NullFallback>,
      occupancy: Option<Mutex<Occupancy>>,
@@ -140,7 +143,17 @@ index f0762d8d360f78364fa8b86ebddc059823a63bf9..ee30844bbf905c2b6b44269c75e58c9a
      /// Whether set 1 and set 2 were created with `UPDATE_AFTER_BIND` / `UPDATE_UNUSED_WHILE_PENDING`.
      update_after_bind: bool,
      /// When `update_after_bind` is false, the device's graphics/compute queue to drain before
-@@ -862,7 +883,7 @@ impl Arrays {
+     /// mutating set 1 or set 2 via `vkUpdateDescriptorSets`, so no pending command buffer uses
+     /// the descriptor set during the host write.
+     drain_queue: Option<Arc<Mutex<vk::Queue>>>,
++    /// Monotonic counter incremented on each queue submission when `drain_queue` is active.
++    queue_epoch: AtomicU64,
++    /// Last `queue_epoch` already drained by `vkQueueWaitIdle`.
++    drained_epoch: AtomicU64,
+     /// How many times an element of set 1 or set 2 was written ([`Arrays::writes`]).
+     writes: AtomicU64,
+     pub(crate) grants: Mutex<Grants>,
+@@ -862,7 +887,7 @@ impl Arrays {
      pub(crate) unsafe fn new(
          device: &ash::Device,
          counters: &Counters,
@@ -149,7 +162,7 @@ index f0762d8d360f78364fa8b86ebddc059823a63bf9..ee30844bbf905c2b6b44269c75e58c9a
          null_fallback: Option<(&vk::PhysicalDeviceMemoryProperties, u32)>,
          drain_queue: Option<Arc<Mutex<vk::Queue>>>,
      ) -> Result<Arrays, Error> {
-@@ -896,6 +917,11 @@ impl Arrays {
+@@ -896,6 +921,23 @@ impl Arrays {
          Some((self.fallback?.occupancy_buffer, offset, bytes))
      }
  
@@ -158,10 +171,22 @@ index f0762d8d360f78364fa8b86ebddc059823a63bf9..ee30844bbf905c2b6b44269c75e58c9a
 +        self.sizes.textures
 +    }
 +
++    /// Whether set 1 uses `UPDATE_AFTER_BIND` / `UPDATE_UNUSED_WHILE_PENDING`.
++    pub(crate) fn update_after_bind(&self) -> bool {
++        self.update_after_bind
++    }
++
++    /// Notes that a submission was enqueued on the graphics/compute queue.
++    pub(crate) fn note_queue_submit(&self) {
++        if self.drain_queue.is_some() {
++            self.queue_epoch.fetch_add(1, Ordering::Release);
++        }
++    }
++
      /// Set 1, which each command buffer binds before its first pipeline, and again where the
      /// device does not show a bound set's later writes (`Core::rebinds_arrays`).
      pub(crate) fn set(&self) -> vk::DescriptorSet {
-@@ -1247,24 +1273,32 @@ impl Arrays {
+@@ -1247,24 +1289,32 @@ impl Arrays {
          let named = [
              (second.as_ref()).map(|info| {
                  write(self.set, SAMPLED_BINDING, sampled_type, info)
@@ -206,7 +231,7 @@ index f0762d8d360f78364fa8b86ebddc059823a63bf9..ee30844bbf905c2b6b44269c75e58c9a
          ];
          if let Some(bits) = &mut occupancy {
              let states = [
-@@ -1357,13 +1391,13 @@ impl Arrays {
+@@ -1357,13 +1407,13 @@ impl Arrays {
              (
                  SAMPLED_BINDING,
                  vk::DescriptorType::SAMPLED_IMAGE,
@@ -222,7 +247,29 @@ index f0762d8d360f78364fa8b86ebddc059823a63bf9..ee30844bbf905c2b6b44269c75e58c9a
                  &storage,
              ),
              (0, vk::DescriptorType::SAMPLED_IMAGE, PLANE_NULL, &sampled),
-@@ -1571,7 +1605,7 @@ impl Arrays {
+@@ -1384,10 +1434,17 @@ impl Arrays {
+         #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+         self.record(writes);
+         if let Some(queue) = &self.drain_queue {
+-            let queue = lock(queue);
+-            // SAFETY: the device and queue are live; draining before host descriptor writes avoids
+-            // mutating a set referenced by pending work when UPDATE_UNUSED_WHILE_PENDING is absent.
+-            let _ = unsafe { device.queue_wait_idle(*queue) };
++            if self.queue_epoch.load(Ordering::Acquire) != self.drained_epoch.load(Ordering::Acquire)
++            {
++                let queue = lock(queue);
++                let epoch = self.queue_epoch.load(Ordering::Acquire);
++                if epoch != self.drained_epoch.load(Ordering::Acquire) {
++                    // SAFETY: the device and queue are live; draining before host descriptor writes avoids
++                    // mutating a set referenced by pending work when UPDATE_UNUSED_WHILE_PENDING is absent.
++                    let _ = unsafe { device.queue_wait_idle(*queue) };
++                    self.drained_epoch.store(epoch, Ordering::Release);
++                }
++            }
+         }
+         // SAFETY: the caller's contract; no shader reads a null element, and only this call, under
+         // the grants' lock, writes it.
+@@ -1571,7 +1628,7 @@ impl Arrays {
      ) -> Result<u32, Error> {
          let mut grants = lock(&self.grants);
          let index = (grants.variants.pop()).ok_or(Error::Limit(Limit::LodClampVariants {
@@ -231,7 +278,7 @@ index f0762d8d360f78364fa8b86ebddc059823a63bf9..ee30844bbf905c2b6b44269c75e58c9a
          }))?;
          // SAFETY: the caller's contract; no variant held the element, so no work uses it, and the
          // lock is held.
-@@ -1617,7 +1651,7 @@ impl Arrays {
+@@ -1617,7 +1674,7 @@ impl Arrays {
      ) -> Result<u32, Error> {
          let mut grants = lock(&self.grants);
          let first = (grants.runs.pop()).ok_or(Error::Limit(Limit::LevelElements {
@@ -240,7 +287,7 @@ index f0762d8d360f78364fa8b86ebddc059823a63bf9..ee30844bbf905c2b6b44269c75e58c9a
          }))?;
          counters.rise(Gauge::LevelElements);
          // SAFETY: the caller's contract; no texture held the run, so no work uses it, and the
-@@ -1926,7 +1960,8 @@ impl Made {
+@@ -1926,7 +1983,8 @@ impl Made {
          &mut self,
          device: &ash::Device,
          counters: &Counters,
@@ -250,7 +297,7 @@ index f0762d8d360f78364fa8b86ebddc059823a63bf9..ee30844bbf905c2b6b44269c75e58c9a
          null_fallback: Option<(&vk::PhysicalDeviceMemoryProperties, u32)>,
          drain_queue: Option<Arc<Mutex<vk::Queue>>>,
      ) -> Result<Arrays, Error> {
-@@ -1942,7 +1977,7 @@ impl Made {
+@@ -1942,7 +2000,7 @@ impl Made {
          // (the floor's). Fall back to no fetch tail if layout support refuses the extra slots.
          let occupancy = null_fallback.is_some();
          let make_layout = |fetch| {
@@ -259,7 +306,7 @@ index f0762d8d360f78364fa8b86ebddc059823a63bf9..ee30844bbf905c2b6b44269c75e58c9a
              counts[SAMPLED_BINDING as usize] += fetch;
              with_arrays_layout(counts, occupancy, update_after_bind, |info| unsafe {
                  supported(device, info, 1)?;
-@@ -2009,23 +2044,23 @@ impl Made {
+@@ -2009,23 +2067,23 @@ impl Made {
          let mut sizes = vec![
              vk::DescriptorPoolSize {
                  ty: vk::DescriptorType::SAMPLED_IMAGE,
@@ -288,7 +335,7 @@ index f0762d8d360f78364fa8b86ebddc059823a63bf9..ee30844bbf905c2b6b44269c75e58c9a
              },
          ];
          if occupancy {
-@@ -2079,9 +2114,21 @@ impl Made {
+@@ -2079,9 +2137,21 @@ impl Made {
              self.fallback = Some(unsafe { NullFallback::new(device, memory, queue_family) }?);
          }
          // SAFETY: the set is the device's and no command buffer uses it yet.
@@ -313,13 +360,15 @@ index f0762d8d360f78364fa8b86ebddc059823a63bf9..ee30844bbf905c2b6b44269c75e58c9a
              .rev()
              .collect();
          Ok(Arrays {
-@@ -2096,13 +2143,14 @@ impl Made {
+@@ -2096,13 +2166,16 @@ impl Made {
              plain,
              compare,
              fallback: self.fallback,
 +            sizes: array_sizes,
              update_after_bind,
              drain_queue,
++            queue_epoch: AtomicU64::new(0),
++            drained_epoch: AtomicU64::new(0),
              writes: AtomicU64::new(0),
              fetch_elements,
              grants: Mutex::new(grants),
@@ -329,7 +378,7 @@ index f0762d8d360f78364fa8b86ebddc059823a63bf9..ee30844bbf905c2b6b44269c75e58c9a
              ),
              #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
              calls: Mutex::new(Vec::new()),
-@@ -2369,13 +2417,20 @@ const NULL_SAMPLED: Sampled = (
+@@ -2369,13 +2442,20 @@ const NULL_SAMPLED: Sampled = (
  /// array's [`SAMPLED_ELEMENTS`], the storage-texture array's level elements past its textures,
  /// each sampler array's [`SAMPLER_ELEMENTS`], its variant elements past the [`SAMPLERS`] a
  /// pipeline's layout names.
@@ -353,7 +402,7 @@ index f0762d8d360f78364fa8b86ebddc059823a63bf9..ee30844bbf905c2b6b44269c75e58c9a
      counts
  }
  
-@@ -2394,6 +2449,7 @@ unsafe fn fill(
+@@ -2394,6 +2474,7 @@ unsafe fn fill(
      plain: vk::Sampler,
      compare: vk::Sampler,
      fetch_elements: u32,
@@ -361,7 +410,7 @@ index f0762d8d360f78364fa8b86ebddc059823a63bf9..ee30844bbf905c2b6b44269c75e58c9a
      fallback: Option<NullFallback>,
  ) {
      let null_sampled = fallback.map_or(vk::ImageView::null(), |f| f.sampled_view);
-@@ -2403,19 +2459,20 @@ unsafe fn fill(
+@@ -2403,19 +2484,20 @@ unsafe fn fill(
          vk::DescriptorImageInfo::default()
              .image_view(null_sampled)
              .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
@@ -386,7 +435,7 @@ index f0762d8d360f78364fa8b86ebddc059823a63bf9..ee30844bbf905c2b6b44269c75e58c9a
      let occ_info = fallback.map(|f| {
          [vk::DescriptorBufferInfo::default()
              .buffer(f.occupancy_buffer)
-@@ -2457,13 +2514,13 @@ unsafe fn fill(
+@@ -2457,13 +2539,13 @@ unsafe fn fill(
              set,
              UNIFORM_TEXELS_BINDING,
              vk::DescriptorType::UNIFORM_TEXEL_BUFFER,
@@ -403,10 +452,18 @@ index f0762d8d360f78364fa8b86ebddc059823a63bf9..ee30844bbf905c2b6b44269c75e58c9a
      ];
      if let Some(occ_info) = occ_info.as_ref() {
 diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
-index c5ebeda86ac8f090902a18fe575ea6e2cab1362a..5a638446e1f260ae10186145965d09db2327fe2f 100644
+index c5ebeda..0bbb629 100644
 --- a/crates/metal2vulkan-runtime/src/device.rs
 +++ b/crates/metal2vulkan-runtime/src/device.rs
-@@ -2623,6 +2623,7 @@ unsafe fn objects(
+@@ -1474,6 +1474,7 @@ impl Device {
+             counters.clone(),
+             granularity,
+             alignment,
++            !capabilities.update_after_bind,
+         );
+         #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+         if options.idle_clock_held {
+@@ -2623,6 +2624,7 @@ unsafe fn objects(
              inputs,
              fetch_elements,
              capabilities.update_after_bind,
@@ -415,7 +472,7 @@ index c5ebeda86ac8f090902a18fe575ea6e2cab1362a..5a638446e1f260ae10186145965d09db
          let null_fallback = (capabilities.features.robustness2.null_descriptor != vk::TRUE)
              .then_some((&capabilities.memory, capabilities.queue_family));
 diff --git a/crates/metal2vulkan-runtime/src/floor.rs b/crates/metal2vulkan-runtime/src/floor.rs
-index fad804711f43d6792aab6775699c9d4e425020b8..891e91c6a6f9a5b8bbf03339dab22486ae4c342b 100644
+index fad8047..2908fda 100644
 --- a/crates/metal2vulkan-runtime/src/floor.rs
 +++ b/crates/metal2vulkan-runtime/src/floor.rs
 @@ -1069,7 +1069,7 @@ pub(crate) fn small() -> bool {
@@ -457,10 +514,10 @@ index fad804711f43d6792aab6775699c9d4e425020b8..891e91c6a6f9a5b8bbf03339dab22486
 +    };
 +
 +    pub(crate) const COMPACT_NON_UAB: Self = Self {
-+        textures: 20_480,
++        textures: 18_432,
 +        storage_textures: 128,
 +        level_elements: 64,
-+        uniform_texels: 20_480,
++        uniform_texels: 1_024,
 +        storage_texels: 64,
 +        samplers: SAMPLERS,
 +        sampler_variants: 256,
@@ -668,8 +725,168 @@ index fad804711f43d6792aab6775699c9d4e425020b8..891e91c6a6f9a5b8bbf03339dab22486
  /// A member's Vulkan name from ash's spelling: `buffer_device_address` is `bufferDeviceAddress`.
  pub(crate) fn vulkan_name(member: &str) -> String {
      let mut name = String::with_capacity(member.len());
+diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-runtime/src/memory.rs
+index c472fae..4c49d86 100644
+--- a/crates/metal2vulkan-runtime/src/memory.rs
++++ b/crates/metal2vulkan-runtime/src/memory.rs
+@@ -86,6 +86,9 @@ pub(crate) const IDLE_AGE_NANOS: u64 = 250_000_000;
+ /// these events within the idle age frees nothing sooner than the idle age frees it.
+ pub(crate) const IDLE_EVENTS: u64 = 1024;
+ 
++/// Tighter idle-event threshold used on compact non-UAB mobile GPUs to reclaim memory faster.
++const COMPACT_IDLE_EVENTS: u64 = 128;
++
+ /// The quiet time, in nanoseconds of [`host_time`](crate::host_time): a second. Once the device
+ /// has had no command buffer in flight and no event ([`IDLE_EVENTS`]) for this long, it is quiet:
+ /// the block-maker thread frees everything it keeps idle, the further staging regions and the
+@@ -112,6 +115,9 @@ pub(crate) const QUIET_NANOS: u64 = 1_000_000_000;
+ /// sixteen units.
+ pub(crate) const IDLE_LONG_BYTES: u64 = 256 << 20;
+ 
++/// Tighter idle long-allocation cap used on compact non-UAB mobile GPUs (64 MiB).
++const COMPACT_IDLE_LONG_BYTES: u64 = 64 << 20;
++
+ /// How soon the block-maker thread reads again a sparse bind that an imported block given back
+ /// waits for ([`bound`]), or the submission that settles an import of host memory given back
+ /// ([`crate::settle`]): either completes with no retirement round to wake the thread where no
+@@ -254,8 +260,12 @@ pub(crate) enum Due {
+ /// at `since` and stayed idle is due at `now` once both [`IDLE_AGE_NANOS`] of host time and
+ /// [`IDLE_EVENTS`] of the device's events have passed since.
+ pub(crate) fn idle_due(since: Stamp, now: Stamp) -> Due {
++    idle_due_events(since, now, IDLE_EVENTS)
++}
++
++fn idle_due_events(since: Stamp, now: Stamp, idle_events: u64) -> Due {
+     let at = since.at.saturating_add(IDLE_AGE_NANOS);
+-    let events = since.events.saturating_add(IDLE_EVENTS);
++    let events = since.events.saturating_add(idle_events);
+     if now.at < at {
+         Due::At(at)
+     } else if now.events < events {
+@@ -1231,6 +1241,8 @@ pub(crate) struct Pool {
+     /// The alignment of a buffer of the pool's usage, which Vulkan holds the same for every such
+     /// buffer.
+     alignment: u64,
++    /// Whether tighter idle reclamation thresholds apply (compact non-UAB devices).
++    compact_idle: bool,
+     /// For the device tests: each idle allocation the block-maker thread freed, as when it became
+     /// idle, when its free began and when it ended, in nanoseconds of
+     /// [`host_time`](crate::host_time).
+@@ -1738,6 +1750,7 @@ impl Pool {
+         counters: Counters,
+         granularity: u64,
+         alignment: u64,
++        compact_idle: bool,
+     ) -> Pool {
+         Pool {
+             state: Mutex::new(State {
+@@ -1803,6 +1816,7 @@ impl Pool {
+             counters,
+             granule: GRANULE.max(granularity.next_power_of_two()),
+             alignment,
++            compact_idle,
+             #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+             frees: Mutex::new(Vec::new()),
+             #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+@@ -2906,10 +2920,20 @@ impl Pool {
+         match pass {
+             Pass::Short => Rule::Free(memory, Cause::Short),
+             Pass::Quiet => Rule::Free(memory, Cause::Quiet),
+-            Pass::At(now) => match (state.over_bound(class), idle_due(since, now)) {
+-                (Some(long), _) => Rule::Free(long, Cause::OverBound),
+-                (None, Due::Now) => Rule::Free(memory, Cause::PassedOver),
+-                (None, due) => Rule::KeepUntil(Wake::of(due)),
++            Pass::At(now) => {
++                let (idle_events, idle_long_bytes) = if self.compact_idle {
++                    (COMPACT_IDLE_EVENTS, COMPACT_IDLE_LONG_BYTES)
++                } else {
++                    (IDLE_EVENTS, IDLE_LONG_BYTES)
++                };
++                match (
++                    state.over_bound(class, idle_long_bytes),
++                    idle_due_events(since, now, idle_events),
++                ) {
++                    (Some(long), _) => Rule::Free(long, Cause::OverBound),
++                    (None, Due::Now) => Rule::Free(memory, Cause::PassedOver),
++                    (None, due) => Rule::KeepUntil(Wake::of(due)),
++                }
+             },
+         }
+     }
+@@ -3573,12 +3597,12 @@ impl State {
+ 
+     /// Where the idle long allocations of `class`, each longer than [`ALLOCATION_LEN`], hold more
+     /// than [`IDLE_LONG_BYTES`]: the oldest of them, never the newest.
+-    fn over_bound(&self, class: MemoryClass) -> Option<vk::DeviceMemory> {
++    fn over_bound(&self, class: MemoryClass, max_bytes: u64) -> Option<vk::DeviceMemory> {
+         let idle_long = (self.allocations[class.index()].iter()).filter(|allocation| {
+             allocation.live == 0 && !allocation.retiring && !allocation.unit()
+         });
+         let bytes: u64 = idle_long.clone().map(|allocation| allocation.len).sum();
+-        if bytes <= IDLE_LONG_BYTES {
++        if bytes <= max_bytes {
+             return None;
+         }
+         let age =
+diff --git a/crates/metal2vulkan-runtime/src/places.rs b/crates/metal2vulkan-runtime/src/places.rs
+index 15fa6f4..997c1c5 100644
+--- a/crates/metal2vulkan-runtime/src/places.rs
++++ b/crates/metal2vulkan-runtime/src/places.rs
+@@ -29,6 +29,17 @@ use std::sync::Mutex;
+ /// The length of the blocks a set takes for places no longer than it.
+ const BLOCK_LEN: u64 = MemoryClass::Private.block_len();
+ 
++/// Smaller texture block slice length used on compact non-UAB devices to limit fragmentation
++/// and peak held bytes on unified-memory mobile GPUs.
++const COMPACT_BLOCK_LEN: u64 = 4 << 20;
++
++fn block_len(core: &Core) -> u64 {
++    match core.arrays.update_after_bind() {
++        true => BLOCK_LEN,
++        false => COMPACT_BLOCK_LEN,
++    }
++}
++
+ /// One set of blocks.
+ pub(crate) struct Places {
+     blocks: Mutex<Vec<PlaceBlock>>,
+@@ -100,9 +111,10 @@ fn place_in(
+     core: &Core,
+     len: u64,
+     align: u64,
++    block_len: u64,
+ ) -> Option<(Place, Memory)> {
+     (blocks.iter_mut())
+-        .filter(|block| block.memory.len == BLOCK_LEN)
++        .filter(|block| block.memory.len == block_len)
+         .find_map(|block| block.take(core, len, align))
+ }
+ 
+@@ -155,10 +167,11 @@ impl Places {
+         len: u64,
+         align: u64,
+     ) -> Result<(Place, Memory), Error> {
+-        if let Some(placed) = place_in(&mut lock(&self.blocks), core, len, align) {
++        let block_len = block_len(core);
++        if let Some(placed) = place_in(&mut lock(&self.blocks), core, len, align, block_len) {
+             return Ok(placed);
+         }
+-        let taken = core.take_memory(MemoryClass::Private, len.max(BLOCK_LEN), Site::TextureBlock);
++        let taken = core.take_memory(MemoryClass::Private, len.max(block_len), Site::TextureBlock);
+         let memory = match taken {
+             Ok(memory) => memory,
+             // Its spill, which would hold no place, refused by the consumer's host-memory
+@@ -173,7 +186,7 @@ impl Places {
+         let mut placed = None;
+         if !memory.spilled() {
+             let mut blocks = lock(&self.blocks);
+-            placed = place_in(&mut blocks, core, len, align);
++            placed = place_in(&mut blocks, core, len, align, block_len);
+             if placed.is_none() {
+                 let mut block = PlaceBlock {
+                     memory,
 diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
-index 6657cb25637d14dda163e8cd367168a96d6ba46e..9cc8fe006c26e4c53059890b369a2d35bc0c2ffb 100644
+index 6657cb2..9cc8fe0 100644
 --- a/crates/metal2vulkan-runtime/src/render_encoder.rs
 +++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
 @@ -1957,7 +1957,7 @@ fn begin(
@@ -681,8 +898,25 @@ index 6657cb25637d14dda163e8cd367168a96d6ba46e..9cc8fe006c26e4c53059890b369a2d35
              y.blocks[0] = block(building, luma, y.halved.then_some(y.planes[1].extent))?;
              planes_in = true;
          }
+diff --git a/crates/metal2vulkan-runtime/src/submit.rs b/crates/metal2vulkan-runtime/src/submit.rs
+index 398d4aa..ff50a59 100644
+--- a/crates/metal2vulkan-runtime/src/submit.rs
++++ b/crates/metal2vulkan-runtime/src/submit.rs
+@@ -4588,7 +4588,11 @@ pub(crate) unsafe fn queue_submit2(
+         }
+     }
+     // SAFETY: the caller's.
+-    unsafe { core.device.queue_submit2(queue, infos, fence) }
++    let result = unsafe { core.device.queue_submit2(queue, infos, fence) };
++    if result.is_ok() {
++        core.arrays.note_queue_submit();
++    }
++    result
+ }
+ 
+ /// The progress value that completes after a command buffer of `infos`: the last one signalled,
 diff --git a/crates/metal2vulkan-runtime/src/tests/arrays.rs b/crates/metal2vulkan-runtime/src/tests/arrays.rs
-index 57e4c9f811a7863df1201a5434ee55ec8234a6d8..2685ef4303f9a1ea1e1c7be9401061177899e587 100644
+index 57e4c9f..2685ef4 100644
 --- a/crates/metal2vulkan-runtime/src/tests/arrays.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/arrays.rs
 @@ -534,7 +534,14 @@ mod on_device {
@@ -702,7 +936,7 @@ index 57e4c9f811a7863df1201a5434ee55ec8234a6d8..2685ef4303f9a1ea1e1c7be940106117
                  core.instance
                      .vk()
 diff --git a/crates/metal2vulkan-runtime/src/tests/floor.rs b/crates/metal2vulkan-runtime/src/tests/floor.rs
-index 90e4d7e78a37599b52bc9c6a1ed3c971bf1d59bf..079df7f23cb51a6da110e8cbb855c2e9605db713 100644
+index 90e4d7e..079df7f 100644
 --- a/crates/metal2vulkan-runtime/src/tests/floor.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/floor.rs
 @@ -585,9 +585,9 @@ fn the_small_floor_enables_the_layer_output_where_reported_and_is_the_floor_othe
@@ -782,7 +1016,7 @@ index 90e4d7e78a37599b52bc9c6a1ed3c971bf1d59bf..079df7f23cb51a6da110e8cbb855c2e9
  
  #[test]
 diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
-index bd9f14f30ad5fd7012ed61304140208758d5f2d5..41fc7fea8c481d97a7be9d4e55ee09eab12393b7 100644
+index bd9f14f..41fc7fe 100644
 --- a/crates/metal2vulkan-runtime/src/texture.rs
 +++ b/crates/metal2vulkan-runtime/src/texture.rs
 @@ -10117,7 +10117,7 @@ pub(crate) trait TextureObject {

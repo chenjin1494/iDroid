@@ -6,17 +6,17 @@ Subject: [PATCH] Support compact non-UAB descriptor arrays and 384-thread
 
 Signed-off-by: chenjin1494 <chenjin1494@users.noreply.github.com>
 ---
- crates/metal2vulkan-runtime/src/arrays.rs     | 144 ++++++++-----
+ crates/metal2vulkan-runtime/src/arrays.rs     | 153 +++++++++-----
  crates/metal2vulkan-runtime/src/device.rs     |   1 +
  crates/metal2vulkan-runtime/src/floor.rs      | 191 +++++++++++++++++-
  .../src/render_encoder.rs                     |   2 +-
  .../metal2vulkan-runtime/src/tests/arrays.rs  |   9 +-
  .../metal2vulkan-runtime/src/tests/floor.rs   |  43 +++-
  crates/metal2vulkan-runtime/src/texture.rs    |   6 +-
- 7 files changed, 330 insertions(+), 66 deletions(-)
+ 7 files changed, 337 insertions(+), 68 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/arrays.rs b/crates/metal2vulkan-runtime/src/arrays.rs
-index f0762d8d360f78364fa8b86ebddc059823a63bf9..12d2afcb80cb60145c9a812496d0d00b011baffc 100644
+index f0762d8d360f78364fa8b86ebddc059823a63bf9..ee30844bbf905c2b6b44269c75e58c9a75b390e2 100644
 --- a/crates/metal2vulkan-runtime/src/arrays.rs
 +++ b/crates/metal2vulkan-runtime/src/arrays.rs
 @@ -77,8 +77,8 @@ use crate::counters::{Counters, Gauge, Metric, Part};
@@ -30,7 +30,16 @@ index f0762d8d360f78364fa8b86ebddc059823a63bf9..12d2afcb80cb60145c9a812496d0d00b
  };
  use crate::Device;
  use ash::vk;
-@@ -117,7 +117,9 @@ pub(crate) const SAMPLED_ELEMENTS: u32 = 2 * TEXTURES;
+@@ -90,7 +90,7 @@ use metal2vulkan::pipeline::{
+     SECOND_PLANE_SET,
+ };
+ use std::ops::Range;
+-use std::sync::atomic::{AtomicU64, Ordering};
++use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+ use std::sync::{Arc, Mutex};
+ 
+ /// A sampled element's view and the layout its image is in whenever work samples it.
+@@ -117,10 +117,16 @@ pub(crate) const SAMPLED_ELEMENTS: u32 = 2 * TEXTURES;
  /// [`TEXTURES`]. Of the storage-texture array it is the last level element: a texture has at most
  /// 15 of its run's 16 (`Texture::hold_levels`), and an access past its levels reaches none. Of the
  /// second-plane array it is index 0's: a nil texture has no second plane.
@@ -40,7 +49,23 @@ index f0762d8d360f78364fa8b86ebddc059823a63bf9..12d2afcb80cb60145c9a812496d0d00b
  pub(crate) const STORAGE_NULL: u32 = TEXTURES + LEVEL_ELEMENTS - 1;
  pub(crate) const PLANE_NULL: u32 = 0;
  
-@@ -259,6 +261,7 @@ pub(crate) struct Placed {
++/// Active texture array length reported by [`IndexClass::range`], updated when a device is
++/// created with compact non-UAB array sizes so consumers allocate within the active range.
++static ACTIVE_TEXTURES: AtomicU32 = AtomicU32::new(TEXTURES);
++
+ /// The element list of an index's every element at its array's default.
+ const DEFAULTS: [(usize, Option<vk::Sampler>); SAMPLER_ARRAYS as usize] =
+     [(0, None), (1, None), (2, None)];
+@@ -177,7 +183,7 @@ impl IndexClass {
+     /// The indices the class's grants are taken from.
+     pub fn range(self) -> Range<u32> {
+         match self {
+-            IndexClass::Texture => 1..TEXTURES,
++            IndexClass::Texture => 1..ACTIVE_TEXTURES.load(Ordering::Relaxed),
+             IndexClass::Sampler => 1..SAMPLERS,
+         }
+     }
+@@ -259,6 +265,7 @@ pub(crate) struct Placed {
  /// The indices granted, one bit per index of each class's array, and of those the indices an
  /// object holds, each with its one owner: the object placed there last.
  pub(crate) struct Grants {
@@ -48,7 +73,7 @@ index f0762d8d360f78364fa8b86ebddc059823a63bf9..12d2afcb80cb60145c9a812496d0d00b
      granted: [Bits; 2],
      /// Each index's owner word, 0 where no object holds it (owner words start at 1).
      owners: [Box<[u64]>; 2],
-@@ -278,15 +281,20 @@ pub(crate) struct Grants {
+@@ -278,15 +285,20 @@ pub(crate) struct Grants {
  
  impl Grants {
      pub(crate) fn new() -> Grants {
@@ -74,7 +99,7 @@ index f0762d8d360f78364fa8b86ebddc059823a63bf9..12d2afcb80cb60145c9a812496d0d00b
                  .step_by(LEVEL_RUN as usize)
                  .rev()
                  .collect(),
-@@ -295,6 +303,13 @@ impl Grants {
+@@ -295,6 +307,13 @@ impl Grants {
          }
      }
  
@@ -88,7 +113,7 @@ index f0762d8d360f78364fa8b86ebddc059823a63bf9..12d2afcb80cb60145c9a812496d0d00b
      fn bit(&self, class: IndexClass, index: u32) -> bool {
          self.granted[class.slot()].get(index)
      }
-@@ -307,7 +322,7 @@ impl Grants {
+@@ -307,7 +326,7 @@ impl Grants {
      /// from now, and an object there before no longer does, as Metal's later texture at a
      /// resource ID takes the ID.
      pub(crate) fn place(&mut self, class: IndexClass, index: u32) -> Result<Placed, Error> {
@@ -97,7 +122,7 @@ index f0762d8d360f78364fa8b86ebddc059823a63bf9..12d2afcb80cb60145c9a812496d0d00b
              return Err(Error::Refused(Refusal::IndicesNotGranted { class, index }));
          }
          self.last += 1;
-@@ -341,7 +356,7 @@ impl Grants {
+@@ -341,7 +360,7 @@ impl Grants {
          first: u32,
          count: u32,
      ) -> Result<IndexGrant, Error> {
@@ -106,7 +131,7 @@ index f0762d8d360f78364fa8b86ebddc059823a63bf9..12d2afcb80cb60145c9a812496d0d00b
          let inside = count > 0
              && first >= range.start
              && first.checked_add(count).is_some_and(|end| end <= range.end);
-@@ -825,6 +840,8 @@ pub(crate) struct Arrays {
+@@ -825,6 +844,8 @@ pub(crate) struct Arrays {
      /// Fallback zeroed views where `VK_EXT_robustness2::nullDescriptor` is absent.
      fallback: Option<NullFallback>,
      occupancy: Option<Mutex<Occupancy>>,
@@ -115,7 +140,7 @@ index f0762d8d360f78364fa8b86ebddc059823a63bf9..12d2afcb80cb60145c9a812496d0d00b
      /// Whether set 1 and set 2 were created with `UPDATE_AFTER_BIND` / `UPDATE_UNUSED_WHILE_PENDING`.
      update_after_bind: bool,
      /// When `update_after_bind` is false, the device's graphics/compute queue to drain before
-@@ -862,7 +879,7 @@ impl Arrays {
+@@ -862,7 +883,7 @@ impl Arrays {
      pub(crate) unsafe fn new(
          device: &ash::Device,
          counters: &Counters,
@@ -124,7 +149,7 @@ index f0762d8d360f78364fa8b86ebddc059823a63bf9..12d2afcb80cb60145c9a812496d0d00b
          null_fallback: Option<(&vk::PhysicalDeviceMemoryProperties, u32)>,
          drain_queue: Option<Arc<Mutex<vk::Queue>>>,
      ) -> Result<Arrays, Error> {
-@@ -896,6 +913,11 @@ impl Arrays {
+@@ -896,6 +917,11 @@ impl Arrays {
          Some((self.fallback?.occupancy_buffer, offset, bytes))
      }
  
@@ -136,7 +161,7 @@ index f0762d8d360f78364fa8b86ebddc059823a63bf9..12d2afcb80cb60145c9a812496d0d00b
      /// Set 1, which each command buffer binds before its first pipeline, and again where the
      /// device does not show a bound set's later writes (`Core::rebinds_arrays`).
      pub(crate) fn set(&self) -> vk::DescriptorSet {
-@@ -1247,24 +1269,32 @@ impl Arrays {
+@@ -1247,24 +1273,32 @@ impl Arrays {
          let named = [
              (second.as_ref()).map(|info| {
                  write(self.set, SAMPLED_BINDING, sampled_type, info)
@@ -181,7 +206,7 @@ index f0762d8d360f78364fa8b86ebddc059823a63bf9..12d2afcb80cb60145c9a812496d0d00b
          ];
          if let Some(bits) = &mut occupancy {
              let states = [
-@@ -1357,13 +1387,13 @@ impl Arrays {
+@@ -1357,13 +1391,13 @@ impl Arrays {
              (
                  SAMPLED_BINDING,
                  vk::DescriptorType::SAMPLED_IMAGE,
@@ -197,7 +222,7 @@ index f0762d8d360f78364fa8b86ebddc059823a63bf9..12d2afcb80cb60145c9a812496d0d00b
                  &storage,
              ),
              (0, vk::DescriptorType::SAMPLED_IMAGE, PLANE_NULL, &sampled),
-@@ -1571,7 +1601,7 @@ impl Arrays {
+@@ -1571,7 +1605,7 @@ impl Arrays {
      ) -> Result<u32, Error> {
          let mut grants = lock(&self.grants);
          let index = (grants.variants.pop()).ok_or(Error::Limit(Limit::LodClampVariants {
@@ -206,7 +231,7 @@ index f0762d8d360f78364fa8b86ebddc059823a63bf9..12d2afcb80cb60145c9a812496d0d00b
          }))?;
          // SAFETY: the caller's contract; no variant held the element, so no work uses it, and the
          // lock is held.
-@@ -1617,7 +1647,7 @@ impl Arrays {
+@@ -1617,7 +1651,7 @@ impl Arrays {
      ) -> Result<u32, Error> {
          let mut grants = lock(&self.grants);
          let first = (grants.runs.pop()).ok_or(Error::Limit(Limit::LevelElements {
@@ -215,7 +240,7 @@ index f0762d8d360f78364fa8b86ebddc059823a63bf9..12d2afcb80cb60145c9a812496d0d00b
          }))?;
          counters.rise(Gauge::LevelElements);
          // SAFETY: the caller's contract; no texture held the run, so no work uses it, and the
-@@ -1926,7 +1956,8 @@ impl Made {
+@@ -1926,7 +1960,8 @@ impl Made {
          &mut self,
          device: &ash::Device,
          counters: &Counters,
@@ -225,7 +250,7 @@ index f0762d8d360f78364fa8b86ebddc059823a63bf9..12d2afcb80cb60145c9a812496d0d00b
          null_fallback: Option<(&vk::PhysicalDeviceMemoryProperties, u32)>,
          drain_queue: Option<Arc<Mutex<vk::Queue>>>,
      ) -> Result<Arrays, Error> {
-@@ -1942,7 +1973,7 @@ impl Made {
+@@ -1942,7 +1977,7 @@ impl Made {
          // (the floor's). Fall back to no fetch tail if layout support refuses the extra slots.
          let occupancy = null_fallback.is_some();
          let make_layout = |fetch| {
@@ -234,7 +259,7 @@ index f0762d8d360f78364fa8b86ebddc059823a63bf9..12d2afcb80cb60145c9a812496d0d00b
              counts[SAMPLED_BINDING as usize] += fetch;
              with_arrays_layout(counts, occupancy, update_after_bind, |info| unsafe {
                  supported(device, info, 1)?;
-@@ -2009,23 +2040,23 @@ impl Made {
+@@ -2009,23 +2044,23 @@ impl Made {
          let mut sizes = vec![
              vk::DescriptorPoolSize {
                  ty: vk::DescriptorType::SAMPLED_IMAGE,
@@ -263,7 +288,7 @@ index f0762d8d360f78364fa8b86ebddc059823a63bf9..12d2afcb80cb60145c9a812496d0d00b
              },
          ];
          if occupancy {
-@@ -2079,9 +2110,20 @@ impl Made {
+@@ -2079,9 +2114,21 @@ impl Made {
              self.fallback = Some(unsafe { NullFallback::new(device, memory, queue_family) }?);
          }
          // SAFETY: the set is the device's and no command buffer uses it yet.
@@ -282,12 +307,13 @@ index f0762d8d360f78364fa8b86ebddc059823a63bf9..12d2afcb80cb60145c9a812496d0d00b
 +            )
 +        };
 +        let mut grants = Grants::with_sizes(array_sizes);
++        ACTIVE_TEXTURES.store(array_sizes.textures, Ordering::Relaxed);
 +        let sampled_base = array_sizes.sampled_elements();
 +        grants.fetches = (sampled_base..sampled_base + fetch_elements)
              .rev()
              .collect();
          Ok(Arrays {
-@@ -2096,13 +2138,14 @@ impl Made {
+@@ -2096,13 +2143,14 @@ impl Made {
              plain,
              compare,
              fallback: self.fallback,
@@ -303,7 +329,7 @@ index f0762d8d360f78364fa8b86ebddc059823a63bf9..12d2afcb80cb60145c9a812496d0d00b
              ),
              #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
              calls: Mutex::new(Vec::new()),
-@@ -2369,13 +2412,20 @@ const NULL_SAMPLED: Sampled = (
+@@ -2369,13 +2417,20 @@ const NULL_SAMPLED: Sampled = (
  /// array's [`SAMPLED_ELEMENTS`], the storage-texture array's level elements past its textures,
  /// each sampler array's [`SAMPLER_ELEMENTS`], its variant elements past the [`SAMPLERS`] a
  /// pipeline's layout names.
@@ -327,7 +353,7 @@ index f0762d8d360f78364fa8b86ebddc059823a63bf9..12d2afcb80cb60145c9a812496d0d00b
      counts
  }
  
-@@ -2394,6 +2444,7 @@ unsafe fn fill(
+@@ -2394,6 +2449,7 @@ unsafe fn fill(
      plain: vk::Sampler,
      compare: vk::Sampler,
      fetch_elements: u32,
@@ -335,7 +361,7 @@ index f0762d8d360f78364fa8b86ebddc059823a63bf9..12d2afcb80cb60145c9a812496d0d00b
      fallback: Option<NullFallback>,
  ) {
      let null_sampled = fallback.map_or(vk::ImageView::null(), |f| f.sampled_view);
-@@ -2403,19 +2454,20 @@ unsafe fn fill(
+@@ -2403,19 +2459,20 @@ unsafe fn fill(
          vk::DescriptorImageInfo::default()
              .image_view(null_sampled)
              .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
@@ -360,7 +386,7 @@ index f0762d8d360f78364fa8b86ebddc059823a63bf9..12d2afcb80cb60145c9a812496d0d00b
      let occ_info = fallback.map(|f| {
          [vk::DescriptorBufferInfo::default()
              .buffer(f.occupancy_buffer)
-@@ -2457,13 +2509,13 @@ unsafe fn fill(
+@@ -2457,13 +2514,13 @@ unsafe fn fill(
              set,
              UNIFORM_TEXELS_BINDING,
              vk::DescriptorType::UNIFORM_TEXEL_BUFFER,
@@ -389,7 +415,7 @@ index c5ebeda86ac8f090902a18fe575ea6e2cab1362a..5a638446e1f260ae10186145965d09db
          let null_fallback = (capabilities.features.robustness2.null_descriptor != vk::TRUE)
              .then_some((&capabilities.memory, capabilities.queue_family));
 diff --git a/crates/metal2vulkan-runtime/src/floor.rs b/crates/metal2vulkan-runtime/src/floor.rs
-index fad804711f43d6792aab6775699c9d4e425020b8..97478ba322ccb136622c313fcb33dbbe655903b3 100644
+index fad804711f43d6792aab6775699c9d4e425020b8..891e91c6a6f9a5b8bbf03339dab22486ae4c342b 100644
 --- a/crates/metal2vulkan-runtime/src/floor.rs
 +++ b/crates/metal2vulkan-runtime/src/floor.rs
 @@ -1069,7 +1069,7 @@ pub(crate) fn small() -> bool {
@@ -431,10 +457,10 @@ index fad804711f43d6792aab6775699c9d4e425020b8..97478ba322ccb136622c313fcb33dbbe
 +    };
 +
 +    pub(crate) const COMPACT_NON_UAB: Self = Self {
-+        textures: 4_096,
++        textures: 20_480,
 +        storage_textures: 128,
 +        level_elements: 64,
-+        uniform_texels: 4_096,
++        uniform_texels: 20_480,
 +        storage_texels: 64,
 +        samplers: SAMPLERS,
 +        sampler_variants: 256,
